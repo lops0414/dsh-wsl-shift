@@ -32,6 +32,29 @@ func mkdirPath(p string, mode uint32) (int32, bool) {
 	return 0, true
 }
 
+// symlinkPath 在远端创建符号链接。target 原样传给服务端（相对/绝对都可以）：
+// 服务端写成 WSL 兼容的 LX reparse point，因此 9P 与 readlink 都能正确解析。
+func symlinkPath(target, linkPath string) (int32, bool) {
+	drive, slash, ok := parseMountPath(linkPath)
+	if !ok {
+		return 0, false
+	}
+	form := url.Values{}
+	form.Set("drive", string(drive))
+	form.Set("path", slash)
+	form.Set("target", target)
+	if _, errno := rpc("symlink", form); errno != 0 {
+		if isTransport(errno) {
+			return 0, false
+		}
+		return errno, true
+	}
+	// 让影子目录与缓存立刻反映新链接（否则目录清单要等 TTL 才看见它）。
+	invalidateStat(drive, slash)
+	invalidateDirTTL(drive, parentSlash(slash))
+	return 0, true
+}
+
 func rmdirPath(p string) (int32, bool) {
 	drive, slash, ok := parseMountPath(p)
 	if !ok {

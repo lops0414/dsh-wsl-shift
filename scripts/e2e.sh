@@ -89,7 +89,18 @@ else
   echo "  FAIL hits 计数出现"
 fi
 
-echo "[8] inotify 桥接（远端改动 → 原生 inotify 事件）"
+echo "[8] 符号链接（走 RPC，WSL 兼容 reparse point）"
+mkdir -p "$WORK/links"
+echo target-content > "$WORK/links/real.txt"
+check "ln -s 创建" bash -c "ln -s real.txt '$WORK/links/l.txt' && [ -L '$WORK/links/l.txt' ]"
+check "ls 报 l 类型" bash -c "[ \"\$(ls -l '$WORK/links/l.txt' | cut -c1)\" = l ]"
+check "readlink 目标" bash -c "[ \"\$(readlink '$WORK/links/l.txt')\" = real.txt ]"
+check "通过链接读内容" bash -c "[ \"\$(cat '$WORK/links/l.txt')\" = target-content ]"
+check "find -type l" bash -c "[ \"\$(find '$WORK/links' -maxdepth 1 -type l | wc -l)\" -eq 1 ]"
+check "悬空链接可读目标" bash -c "ln -s no-such-file '$WORK/links/dangling' && [ \"\$(readlink '$WORK/links/dangling')\" = no-such-file ]"
+check "纯 9P 视角仍是链接" bash -c "env -u LD_PRELOAD ls -l '$WORK/links/l.txt' | cut -c1 | grep -q l"
+
+echo "[9] inotify 桥接（远端改动 → 原生 inotify 事件）"
 
 WATCH_DIR="$WORK/watch"
 mkdir -p "$WATCH_DIR"

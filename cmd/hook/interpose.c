@@ -71,6 +71,7 @@ static int (*real_access)(const char *, int);
 static int (*real_faccessat)(int, const char *, int, int);
 static DIR *(*real_opendir)(const char *);
 static int (*real_mkdir)(const char *, mode_t);
+static int (*real_symlink)(const char *, const char *);
 static int (*real_mkdirat)(int, const char *, mode_t);
 static int (*real_rmdir)(const char *);
 static int (*real_unlink)(const char *);
@@ -112,6 +113,7 @@ static void load_symbols(void) {
 	LOAD(faccessat);
 	LOAD(opendir);
 	LOAD(mkdir);
+	LOAD(symlink);
 	LOAD(mkdirat);
 	LOAD(rmdir);
 	LOAD(unlink);
@@ -804,6 +806,7 @@ char *canonicalize_file_name(const char *path) {
  *   - 成功：返回真实 inotify 实例上的 wd（watch 挂在影子路径上）；
  *   - 失败：返回 -1，调用方回落到真实 inotify_add_watch，保证语义不变。
  */
+int dsh_symlink(const char *target, const char *linkpath, int *out_err);
 int dsh_inotify_add(int fd, const char *abs, uint32_t mask);
 int dsh_inotify_rm(int fd, int wd);
 
@@ -940,6 +943,49 @@ DIR *opendir(const char *path) {
 }
 
 /* ---------------- namespace 变更 ---------------- */
+
+/* ---------------- symlink ---------------- */
+
+/* 契约：
+ *   - 链接路径不在 /mnt/<盘> 或 hook 未启用：真实调用。
+ *   - 在 /mnt/<盘>：走上游 RPC，服务端写成 WSL 兼容的 LX reparse point
+ *     （CreateSymbolicLink 需要特权，且相对路径语义与 POSIX 不一致）。
+ *   - 服务端拒绝/失败：把 errno 交给程序（两条退路都试过）；传输层失败则回落真实调用。
+ */
+int symlink(const char *target, const char *linkpath) {
+	char abs[PATH_MAX];
+	if (active() && target && linkpath &&
+	    resolve_mnt(AT_FDCWD, linkpath, abs, sizeof(abs))) {
+		int err = 0;
+		if (dsh_symlink(target, abs, &err)) {
+			if (err) {
+				errno = err;
+				return -1;
+			}
+			return 0;
+		}
+	}
+	if (real_symlink) {
+		return real_symlink(target, linkpath);
+	}
+	return (int)syscall(SYS_symlinkat, target, AT_FDCWD, linkpath);
+}
+
+int symlinkat(const char *target, int dirfd, const char *linkpath) {
+	char abs[PATH_MAX];
+	if (active() && target && linkpath &&
+	    resolve_mnt(dirfd, linkpath, abs, sizeof(abs))) {
+		int err = 0;
+		if (dsh_symlink(target, abs, &err)) {
+			if (err) {
+				errno = err;
+				return -1;
+			}
+			return 0;
+		}
+	}
+	return (int)syscall(SYS_symlinkat, target, dirfd, linkpath);
+}
 
 int mkdir(const char *path, mode_t mode) {
 	char abs[PATH_MAX];

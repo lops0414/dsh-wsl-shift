@@ -51,9 +51,14 @@ Go（默认 `CGO_ENABLED=0`）、Rust musl、部分 BusyBox 等静态二进制**
 
 ### 1.1.4 符号链接
 
+- **创建**：`ln -s` 走 `/rpc/symlink`，服务端写成 **WSL 兼容的 `IO_REPARSE_TAG_LX_SYMLINK`**
+  reparse point（不用 `CreateSymbolicLink`：那需要特权，且相对路径语义与 POSIX 不一致）。
+  一次 RPC，创建后立刻出现在目录清单里，不再有 TTL 滞后。
+  已验证纯 9P 视角（不加 `LD_PRELOAD`）看到的就是 `l` 类型、`readlink` 与 `cat` 都正常。
 - **读**：`lstat` 报 `S_IFLNK`、`ls -l` 显示 `-> 目标`、`find -type l` 正确、`readlink`/`realpath` 正确。
-- **打开**：链接一律直通 9P（Windows 侧打不开 WSL 的 LX reparse point），因此比普通文件慢。
-- **创建**：`ln -s` 仍然走 9P，没有 RPC 化；新链接在目录清单里最多滞后一个清单 TTL（默认 2s）。
+- **打开**：链接仍直通 9P（服务端按 Windows 语义跟随链接，与 POSIX 有细微差别，
+  而 9P 能正确解析 LX reparse point），因此通过链接读文件比普通文件慢。
+- 仍有边界：`link()`（硬链接）没有 RPC 化，走 9P。
 
 ### 1.2 `io_uring`
 

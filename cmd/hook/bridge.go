@@ -251,6 +251,20 @@ func dsh_opendir(path *C.char, outShadow *C.char, shadowLen C.size_t, outErr *C.
 	return 1
 }
 
+//export dsh_symlink
+func dsh_symlink(target *C.char, linkPath *C.char, outErr *C.int) C.int {
+	initState()
+	if !enabled || target == nil || linkPath == nil {
+		return 0
+	}
+	errno, handled := symlinkPath(C.GoString(target), C.GoString(linkPath))
+	if !handled {
+		return 0
+	}
+	*outErr = C.int(errno)
+	return 1
+}
+
 //export dsh_mkdir
 func dsh_mkdir(path *C.char, mode C.uint32_t, outErr *C.int) C.int {
 	initState()

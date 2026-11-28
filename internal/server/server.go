@@ -160,6 +160,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /rpc/rmdir", s.handleRmdir)
 	s.mux.HandleFunc("POST /rpc/unlink", s.handleUnlink)
 	s.mux.HandleFunc("POST /rpc/rename", s.handleRename)
+	s.mux.HandleFunc("POST /rpc/symlink", s.handleSymlink)
 	s.mux.HandleFunc("POST /rpc/access", s.handleAccess)
 	// 阶段三：ReadDirectoryChangesW → SSE。
 	s.mux.HandleFunc("GET /rpc/watch", s.handleWatch)

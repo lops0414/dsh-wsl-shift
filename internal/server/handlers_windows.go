@@ -438,6 +438,32 @@ func (s *Server) handleUnlink(w http.ResponseWriter, r *http.Request) {
 	s.respond(w, r, newPayload().add("ok", true), nil)
 }
 
+// handleSymlink 是 POST /rpc/symlink：在远端创建 WSL 兼容的符号链接。
+// 请求：drive, path（链接自身）, target（链接目标，可为相对路径）
+func (s *Server) handleSymlink(w http.ResponseWriter, r *http.Request) {
+	args, perr := s.args(r)
+	if perr != nil {
+		writeErr(w, r, perr)
+		return
+	}
+	drive, slashPath, winPath, perr := s.resolve(args)
+	if perr != nil {
+		writeErr(w, r, perr)
+		return
+	}
+	target, perr := s.need(args, "target")
+	if perr != nil {
+		writeErr(w, r, perr)
+		return
+	}
+	if err := createLXSymlink(winPath, target); err != nil {
+		writeErr(w, r, errnoError(err, "symlink"))
+		return
+	}
+	s.invalidate(drive, slashPath)
+	s.respond(w, r, newPayload().add("ok", true), nil)
+}
+
 func (s *Server) handleRename(w http.ResponseWriter, r *http.Request) {
 	args, perr := s.args(r)
 	if perr != nil {

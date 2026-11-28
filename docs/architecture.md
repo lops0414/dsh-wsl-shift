@@ -152,7 +152,8 @@ close                               → 脏区合并 → 1 RPC write → 1 RPC c
 | `readlink` `readlinkat` `__readlink_chk` | P2 | stat 缓存表明不是符号链接 → 立即 `EINVAL`；真链接交真实调用 | GNU `ls -l` 每文件问两次，rg 实测每文件两次；9P 上每次 ~1.7ms |
 | `realpath` `__realpath_chk` `canonicalize_file_name` | P2 | 词法规范化 + 一次 stat；不存在 → `ENOENT`；是符号链接或 stat 失败 → 交真实实现 | glibc 的 realpath 会对每层目录做 **libc 内部** `readlink`（`LD_PRELOAD` 拦不到），9P 上 500µs/次。rg 每文件调一次，这是它从 1.7x 提到 7.0x 的原因 |
 | `chdir` `fchdir` `getcwd` | 不 hook | 真实 `/mnt` 路径，`pwd` 真实 | 相对路径靠 `getcwd` + `/proc/self/fd` 还原 |
-| `chmod` `chown` `utimensat` `link` `symlink` `statfs` | P3 | 透传 9P | |
+| `symlink` `symlinkat` | P4（已实现） | RPC → 服务端写 `IO_REPARSE_TAG_LX_SYMLINK` reparse point（WSL 原生格式）；失败退 `CreateSymbolicLinkW`，再失败回落真实 `symlink` | 见 §5.2.3 |
+| `chmod` `chown` `utimensat` `link` `statfs` | P3 | 透传 9P | 仍走 9P，正确但不加速 |
 | `inotify_add_watch` `inotify_rm_watch` | P3（已实现） | watch 挂在影子目录的同名条目上 + 订阅服务端 `/rpc/watch`；远端事件到达时改写影子条目，由内核投递真实 `IN_*` | 详见 §5.2 |
 | `openat2` | 不覆盖 | 透传 9P | 用量极低 |
 | `io_uring`、直接 `syscall()`、静态链接（Go/musl）、Rust raw syscall（uutils）、容器、setuid | 不可能覆盖 | 仍走真实 `/mnt`（正确，性能同今天） | 见 `docs/limitations.md` |
@@ -261,6 +262,31 @@ Go 的 `os.FileInfo` 不会把它识别成 `ModeSymlink`（实测 `Lstat` 报普
   `lstat` 0.9µs、`open+close` 4.8µs、`open+read+close` 5.1µs。
 - **兜底**：若服务端把空闲句柄回收了（崩溃/长时间未用），写回失败时会按路径重开一次再写，
   保证数据落盘而不是丢掉。
+
+## 5.2.3 创建符号链接（`/rpc/symlink`）
+
+POSIX 的 `ln -s` 在 WSL 侧走我们的 RPC，服务端不调用 `CreateSymbolicLinkW`，而是直接写
+**`IO_REPARSE_TAG_LX_SYMLINK`** 重解析点：
+
+```
+REPARSE_DATA_BUFFER {
+  ULONG  ReparseTag        = 0xA000001D
+  USHORT ReparseDataLength = 4 + len(target)
+  USHORT Reserved          = 0
+  ULONG  Version           = 2
+  UCHAR  Target[]          = UTF-8 目标（相对/绝对原样保存）
+}
+```
+
+为什么是这个格式：
+
+- `CreateSymbolicLinkW` 需要 `SeCreateSymbolicLinkPrivilege`（管理员/开发者模式），普通用户直接失败；
+- 它创建的是 Windows 符号链接，相对目标按 Windows 语义解析，且 9P 会把它当“宿主符号链接”；
+- 而 LX reparse point 是 **WSL 自己用的格式**：不需要特权，相对目标是相对链接所在目录，
+  9P 读出来就是标准 POSIX 符号链接。实测不加 `LD_PRELOAD` 的纯 9P 视角能看到
+  `l` 类型、正确目标、正确长度。
+
+失败时依次退 `CreateSymbolicLinkW` → 真实 `symlink(2)`（9P），保证最坏情况不比今天差。
 
 ## 5.3 一条必须记住的正确性教训
 
