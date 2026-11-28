@@ -6,6 +6,118 @@ import { writeDefaultConfigIfMissing } from './lib/config.js'
 export const name = 'dsh-wsl-shift'
 export const inject = ['tools', 'agents', 'systemPrompt']
 
+/** 对外（dsh-bash-env 等联动方）的 API 版本。 */
+export const WSL_SHIFT_API = 1
+
+/** 当前进程内启用中的 runtime / 插件 ctx，供联动 API 使用。 */
+let activeRuntime
+let activeCtx
+const readyWaiters = new Set()
+
+function publishReady() {
+  if (typeof globalThis === 'undefined') return
+  globalThis.__DSH_WSL_SHIFT__ = {
+    api: WSL_SHIFT_API,
+    get ready() {
+      return activeRuntime?.ready === true
+    },
+    get distro() {
+      return activeRuntime?.distro ?? null
+    },
+    status: wslShiftStatus,
+    createTool: createWslBashToolFor,
+    onReady: onWslShiftReady,
+  }
+  const status = wslShiftStatus()
+  for (const waiter of [...readyWaiters]) {
+    try {
+      waiter(status)
+    } catch {
+      // 联动方回调异常不影响本插件。
+    }
+  }
+}
+
+/** 给联动方读取的运行时状态。 */
+export function wslShiftStatus() {
+  return {
+    api: WSL_SHIFT_API,
+    present: true,
+    ready: activeRuntime?.ready === true,
+    distro: activeRuntime?.distro ?? null,
+    endpoint: activeRuntime?.endpoint ?? null,
+    error: activeRuntime?.error ?? null,
+  }
+}
+
+/** 订阅 ready 变化；已经 ready 时异步回调一次。返回 dispose。 */
+export function onWslShiftReady(callback) {
+  readyWaiters.add(callback)
+  if (activeRuntime?.ready === true) {
+    queueMicrotask(() => {
+      try {
+        callback(wslShiftStatus())
+      } catch {
+        // ignore
+      }
+    })
+  }
+  return () => readyWaiters.delete(callback)
+}
+
+/** 需要自己拼 argv 时用：返回 wsl.exe / distro / 环境前缀。 */
+export function wslCommandPrefix() {
+  if (activeRuntime?.ready !== true) return null
+  return {
+    wslExe: activeRuntime.wslExe,
+    distro: activeRuntime.distro,
+    preamble: activeRuntime.preamble(),
+  }
+}
+
+/**
+ * 给联动方（dsh-bash-env）复用：返回一个可直接 tools.register 的 bash 工具定义。
+ *
+ * @param {object} [options]
+ * @param {object} [options.ctx] 注册用的 Context（通常是 agent.ctx.isolate('shell')）
+ * @param {object} [options.agent]
+ * @param {string} [options.posixCwd] 覆盖会话的 WSL 工作目录
+ * @param {Function} [options.Base] 可选，默认现场加载 @deepseek-ai/dsh-bash-local
+ * @param {Function} [options.defineTool] 可选，默认现场加载 @deepseek-ai/dsh-tools
+ */
+export async function createWslBashToolFor({ ctx, agent, posixCwd, Base, defineTool } = {}) {
+  if (activeRuntime?.ready !== true) {
+    throw new Error('dsh-wsl-shift 尚未就绪（Server 或 WSL 未启动）')
+  }
+  const hostCtx = ctx ?? activeCtx
+  const base = Base ?? await activeCtx.loader
+    .import('@deepseek-ai/dsh-bash-local', () => ({}))
+    .then((mod) => mod.LocalBashExecutor ?? mod.default)
+  const define = defineTool ?? await activeCtx.loader
+    .import('@deepseek-ai/dsh-tools', () => ({}))
+    .then((mod) => mod.defineTool)
+  let cwd = posixCwd
+  if (cwd === undefined && agent !== undefined) {
+    const workingDirectory = activeCtx.get('workingDirectory')
+    const windowsCwd = workingDirectory === undefined ? process.cwd() : await workingDirectory.ensure(agent, undefined)
+    cwd = windowsToPosix(windowsCwd)
+  }
+  return createWslBashTool({
+    Base: base,
+    defineTool: define,
+    ctx: hostCtx,
+    runtime: activeRuntime,
+    posixCwd: cwd ?? '/mnt/c',
+    onWarning: (message) => activeCtx.logger.warn(`dsh-wsl-shift: ${message}`),
+  })
+}
+
+/** dsh-bash-env 是否在管终端：它接管时我们只提供能力，不抢 bash 这个名字。 */
+function bashEnvOwnsTerminal() {
+  const handshake = globalThis.__DSH_BASH_ENV__
+  return handshake !== undefined && handshake !== null && handshake.active === true
+}
+
 /** 给模型的系统提示：说明命令在哪跑、路径怎么写、哪些东西不加速。 */
 function toolchainRule(runtime) {
   return [
@@ -29,6 +141,8 @@ function toolchainRule(runtime) {
 export function apply(ctx) {
   writeDefaultConfigIfMissing()
   const runtime = new ShiftRuntime(ctx.logger)
+  activeCtx = ctx
+  activeRuntime = runtime
   /** @type {Map<object, {installed?: boolean, busy?: boolean, disposers?: Array<() => void>}>} */
   const records = new Map()
   let basePromise
@@ -71,6 +185,8 @@ export function apply(ctx) {
 
   const mount = async (agent) => {
     if (!runtime.ready || stopped) return
+    // dsh-bash-env 在管终端时，我们只提供 createWslBashToolFor 能力，不注册 bash。
+    if (bashEnvOwnsTerminal()) return
     const existing = records.get(agent)
     if (existing?.installed === true || existing?.busy === true) return
     const record = existing ?? {}
@@ -173,11 +289,22 @@ export function apply(ctx) {
   // 停插件时先停 Server，避免遗留进程。
   ctx.effect(() => () => {
     stopped = true
+    if (activeRuntime === runtime) {
+      activeRuntime = undefined
+      activeCtx = undefined
+      if (typeof globalThis !== 'undefined') delete globalThis.__DSH_WSL_SHIFT__
+    }
     void runtime.stop()
   })
 
   const doctor = async () => ({
     ...(await runtime.doctor()),
+    integration: {
+      api: WSL_SHIFT_API,
+      handshakePublished: globalThis.__DSH_WSL_SHIFT__ !== undefined,
+      bashEnvOwnsTerminal: bashEnvOwnsTerminal(),
+      mode: bashEnvOwnsTerminal() ? 'delegated' : 'standalone',
+    },
     agents: ctx.agents.list().map((agent) => ({
       id: agent.id,
       installed: records.get(agent)?.installed === true,
@@ -252,8 +379,12 @@ export function apply(ctx) {
 
   void runtime
     .start()
-    .then(() => reconcile())
+    .then(() => {
+      publishReady()
+      return reconcile()
+    })
     .catch((error) => {
       warn(`未启用：${String(error)}。会话会继续使用原生 pwsh。`)
+      publishReady()
     })
 }
