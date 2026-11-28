@@ -10,9 +10,19 @@ import { detectDistro, runWsl, shQuote } from './wsl.js'
 const here = dirname(fileURLToPath(import.meta.url))
 const pluginDir = join(here, '..')
 export const distDir = join(pluginDir, 'dist')
+/** 兼容两种构建产物位置：plugin/dist（打包安装）与仓库根的 dist（本地开发）。 */
+const distCandidates = [distDir, join(pluginDir, '..', 'dist')]
 
 const SERVER_EXE = 'dsh-wsl-shift-server.exe'
 const HOOK_SO = 'libdshhook.so'
+
+/** 返回第一个存在的文件路径。 */
+function firstExisting(paths) {
+  for (const p of paths) {
+    if (existsSync(p)) return p
+  }
+  return undefined
+}
 
 /** 运行期错误：消息直接展示给用户。 */
 export class RuntimeError extends Error {}
@@ -67,13 +77,13 @@ export class ShiftRuntime {
     if (process.platform !== 'win32') {
       throw new RuntimeError('dsh-wsl-shift 只支持 Windows 宿主')
     }
-    const serverExe = join(distDir, SERVER_EXE)
-    const hookSo = join(distDir, HOOK_SO)
-    if (!existsSync(serverExe)) {
-      throw new RuntimeError(`找不到 ${serverExe}，请先运行 scripts/build.ps1 构建`)
+    const serverExe = firstExisting(distCandidates.map((dir) => join(dir, SERVER_EXE)))
+    const hookSo = firstExisting(distCandidates.map((dir) => join(dir, HOOK_SO)))
+    if (serverExe === undefined) {
+      throw new RuntimeError(`找不到 ${SERVER_EXE}（已尝试 ${distCandidates.join(', ')}），请先运行 scripts/build.ps1 构建`)
     }
-    if (!existsSync(hookSo)) {
-      throw new RuntimeError(`找不到 ${hookSo}，请先运行 scripts/build.ps1 构建`)
+    if (hookSo === undefined) {
+      throw new RuntimeError(`找不到 ${HOOK_SO}（已尝试 ${distCandidates.join(', ')}），请先运行 scripts/build.ps1 构建`)
     }
 
     this.distro = this.config.distro || await detectDistro({ wslExe: this.wslExe })

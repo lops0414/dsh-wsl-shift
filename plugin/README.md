@@ -109,3 +109,12 @@ WSL2
 - fork 后未 exec 的子进程退化为不拦截。
 
 完整说明见 `docs/limitations.md`。
+## 七、与 dsh-bash-env 的冲突（重要）
+
+`dsh-bash-env` 同样会接管 `bash` 这个名字：PowerShell 模式下它会把模型发出的 `bash`
+调用**透明改写成 `pwsh`**。两个插件同时启用时，本插件的 `bash` 会被它劫持，
+命令实际跑在 PowerShell 里。
+
+- 使用本插件时请**禁用 `dsh-bash-env`**（插件卡片关掉即可）；
+- 若你只是想临时切回 Git Bash，重新启用它并关掉本插件；
+- `hidePwsh: false` 只影响本插件是否隐藏 pwsh，不会解除 dsh-bash-env 的改写。

@@ -160,8 +160,10 @@ export function apply(ctx) {
   })
 
   // 兜底：模型凭上下文惯性调用 pwsh 时给出明确指引（不重写命令）。
+  // 只在 hidePwsh 生效时才拦截；配置成保留 pwsh 的用户不应被挡。
   ctx.effect(() => ctx.tools.guard((exec) => {
     if (exec.name !== 'pwsh') return undefined
+    if (runtime.config.hidePwsh === false) return undefined
     const agent = exec.agent ?? ctx.agents.currentInitiator()
     if (agent === undefined) return undefined
     if (records.get(agent)?.installed !== true) return undefined

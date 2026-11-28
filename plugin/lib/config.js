@@ -24,8 +24,8 @@ export function defaultConfig() {
   return {
     // 目标发行版；留空自动取默认发行版。
     distro: '',
-    // wsl.exe 路径。
-    wslExe: 'C:\\Windows\\System32\\wsl.exe',
+    // wsl.exe 路径；默认交给 PATH 解析，避免 System32 重定向之类的问题。
+    wslExe: 'wsl.exe',
     // 允许访问的盘符；留空自动探测。
     drives: [],
     // 元数据缓存 TTL（毫秒）。
@@ -49,7 +49,9 @@ export function loadConfig() {
   const file = configPath()
   if (!existsSync(file)) return base
   try {
-    const parsed = JSON.parse(readFileSync(file, 'utf8'))
+    // 用户可能用记事本/PowerShell 保存成「UTF-8 with BOM」，先剥掉 BOM 再解析。
+    const text = readFileSync(file, 'utf8').replace(/^\uFEFF/, '')
+    const parsed = JSON.parse(text)
     const merged = { ...base, ...parsed }
     if (!Array.isArray(merged.drives)) merged.drives = []
     return merged

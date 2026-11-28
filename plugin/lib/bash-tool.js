@@ -1,6 +1,6 @@
 import { isAbsolute, resolve as resolvePath } from 'node:path'
 
-import { shQuote, windowsToPosix } from './wsl.js'
+import { posixToWindows, shQuote, windowsToPosix } from './wsl.js'
 
 /**
  * Agent 作用域的 bash 工具：命令在 WSL 内执行，环境里带 LD_PRELOAD 与插件配置。
@@ -105,10 +105,10 @@ function processJob(start, outcome) {
   }
 }
 
-/** 把 workdir 归一化成 WSL 内的合法工作目录。 */
-function toPosixWorkdir(workdir, fallback) {
-  if (typeof workdir === 'string' && workdir.startsWith('/mnt/')) return workdir
-  if (typeof workdir === 'string' && /^[A-Za-z]:[\\/]/.test(workdir)) return windowsToPosix(workdir)
+/** 把（可能是 POSIX 的）workdir 归一化成 Windows 路径：spawn 的 cwd 必须是它。 */
+function toWindowsWorkdir(workdir, fallback) {
+  if (typeof workdir === 'string' && /^[A-Za-z]:[\\/]/.test(workdir)) return workdir
+  if (typeof workdir === 'string' && workdir.startsWith('/mnt/')) return posixToWindows(workdir)
   return fallback
 }
 
@@ -126,7 +126,14 @@ function toPosixWorkdir(workdir, fallback) {
 export function createWslBashTool({ Base, defineTool, ctx, runtime, posixCwd, onWarning }) {
   class WslBashExecutor extends Base {
     async execute(spec) {
-      const posix = toPosixWorkdir(spec.workdir, posixCwd)
+      // 进程的 cwd 必须是 Windows 路径（wsl.exe 由 Windows 启动）；
+      // 真正的 Linux 工作目录靠脚本里的 cd 切换。
+      let posix = posixCwd
+      try {
+        posix = windowsToPosix(spec.workdir)
+      } catch {
+        // workdir 不是盘符路径时沿用会话目录。
+      }
       const script = `${runtime.preamble()}cd ${shQuote(posix)} || { echo "dsh-wsl-shift: 无法进入工作目录 ${posix}" >&2; exit 1; }\n${spec.command}`
       return this.executeArgv(spec, [
         runtime.wslExe,
@@ -195,27 +202,30 @@ export function createWslBashTool({ Base, defineTool, ctx, runtime, posixCwd, on
     },
     async execute(args, exec) {
       const agent = exec.agent
-      let workdir = posixCwd
+      // spawn 的 cwd 必须是 Windows 路径；Linux 工作目录由 execute() 里的 cd 处理。
+      let workdir = process.cwd()
       if (agent !== undefined) {
         try {
           const workingDirectory = ctx.get('workingDirectory')
           if (workingDirectory !== undefined) {
-            workdir = toPosixWorkdir(await workingDirectory.ensure(agent, exec.signal), posixCwd)
+            workdir = await workingDirectory.ensure(agent, exec.signal)
           }
         } catch (error) {
-          onWarning?.(`无法读取会话工作目录，回退到默认值：${String(error)}`)
+          onWarning?.(`无法读取会话工作目录，回退到进程目录：${String(error)}`)
         }
       }
       if (typeof args.workdir === 'string' && args.workdir.length > 0) {
         const raw = args.workdir
-        if (raw.startsWith('/')) {
-          workdir = raw
-        } else if (/^[A-Za-z]:[\\/]/.test(raw)) {
-          workdir = windowsToPosix(raw)
-        } else if (isAbsolute(raw)) {
-          workdir = raw
-        } else {
-          workdir = resolvePath(workdir, raw).replace(/\\/g, '/')
+        try {
+          if (raw.startsWith('/mnt/') || (raw.startsWith('/') && isAbsolute(raw))) {
+            workdir = posixToWindows(raw)
+          } else if (/^[A-Za-z]:[\\/]/.test(raw)) {
+            workdir = raw
+          } else {
+            workdir = resolvePath(workdir, raw)
+          }
+        } catch (error) {
+          onWarning?.(`无法把 workdir 映射回 Windows，沿用会话目录：${String(error)}`)
         }
       }
 

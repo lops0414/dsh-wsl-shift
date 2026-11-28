@@ -1,4 +1,4 @@
-﻿# 构建 dsh-wsl-shift 的三个产物：
+# 构建 dsh-wsl-shift 的三个产物：
 #   dist/dsh-wsl-shift-server.exe   Windows HTTP 中转服务
 #   dist/libdshhook.so              WSL 侧 LD_PRELOAD 拦截库（c-shared）
 #   dist/dsh-wsl-shift-wslagent     WSL 侧事件循环（阶段三，存在时才构建）
@@ -66,6 +66,12 @@ ls -l dist/libdshhook.so
         Write-Host "（阶段三尚未实现 wslagent，跳过）"
     }
 }
+
+Write-Host "== 同步到 plugin/dist（打包安装用） =="
+$pluginDist = Join-Path $repo "plugin\dist"
+New-Item -ItemType Directory -Force -Path $pluginDist | Out-Null
+Get-ChildItem (Join-Path $dist "*.exe"), (Join-Path $dist "*.so") -ErrorAction SilentlyContinue |
+    Copy-Item -Destination $pluginDist -Force
 
 Write-Host "== 产物 =="
 Get-ChildItem $dist | Select-Object Name, Length | Format-Table -AutoSize

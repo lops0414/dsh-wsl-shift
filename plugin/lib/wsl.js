@@ -14,6 +14,16 @@ export function windowsToPosix(p) {
   return rest.length === 0 ? `/mnt/${m[1].toLowerCase()}` : `/mnt/${m[1].toLowerCase()}/${rest}`
 }
 
+/** 把 WSL 的 /mnt/<drive>/... 路径转回 Windows 盘符路径。 */
+export function posixToWindows(p) {
+  const m = /^\/mnt\/([A-Za-z])(?:\/(.*))?$/.exec(p)
+  if (m === null) {
+    throw new Error(`不是 /mnt/<drive>/... 形式的路径，无法映射回 Windows：${p}`)
+  }
+  const rest = (m[2] ?? '').replace(/\//g, '\\')
+  return rest.length === 0 ? `${m[1].toUpperCase()}:\\` : `${m[1].toUpperCase()}:\\${rest}`
+}
+
 /** 单引号 shell 转义。 */
 export function shQuote(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`
