@@ -1,0 +1,369 @@
+# dsh-wsl-shift 架构设计
+
+> 状态：阶段一设计定稿（实现中）。
+> 关键词：WSL2、LD_PRELOAD、Go c-shared、memfd、影子目录、无 FUSE、全自研。
+
+## 0. 一句话
+
+把 dsh 会话的 Windows 工作区（任意盘符 `C:`/`D:`/`E:`…）通过 **Go HTTP 中间层 + WSL 侧
+自研 LD_PRELOAD 拦截层**“语义搬进” WSL：Agent 的命令行工具全部在 WSL 内执行，所有对
+`/mnt/<drive>/*` 的 libc 文件调用被改写成“本机 Unix 进程 → TCP → Windows 进程”的直连读写，
+从而绕开 WSL2 访问 Windows 盘的 9P/drvfs 慢路径。
+
+**不使用 FUSE、libfuse、go-fuse、sshfs、9p 用户态、dokan、winfsp，也不使用任何第三方 hook 框架。**
+
+## 1. 目标与非目标
+
+### 目标
+
+1. Agent 的 bash 工具调用在 WSL 目标发行版内执行，`cwd` 指向 `/mnt/<letter>/<relpath>`。
+2. 这些命令产生的所有 `/mnt/<drive>/*` libc 文件调用由拦截层接管，字节最终由 Windows 侧读盘，
+   元数据与内容都不再经过 9P。
+3. 多盘（`C:`/`D:`/`E:`…）统一支持，不假设工作区在 `C:`。
+4. WSL 侧构建临时态（`GOCACHE`/`TMPDIR`/`GOTMPDIR`/`CARGO_TARGET_DIR`）指向 `/dev/shm`。
+5. 启用/禁用时三端生命周期干净：无残留进程、无悬挂句柄、可重复启用。
+6. 文件变化可感知（阶段三）：Windows 侧 `ReadDirectoryChangesW` → SSE → WSL 侧真实 inotify。
+
+### 非目标
+
+- 不做工作区整体搬 tmpfs + 双向同步（一致性与内存风险）。
+- 不追求覆盖静态链接程序、`io_uring`、容器内进程、setuid 程序。
+- 不做跨发行版多实例并行（一个 profile、一个发行版、一个 Server）。
+- 把 `read/write/edit/glob/grep` 工具也搬进 WSL 不是默认行为（见 §11.3）。
+
+## 2. 实测基线（本机，2026-11）
+
+| 项 | 值 |
+|---|---|
+| Windows 盘符 | `C:`、`D:`（`/mnt/c`、`/mnt/d` 均存在） |
+| WSL 发行版 | `Ubuntu-26.04`（默认），另有 `docker-desktop` |
+| WSL 内核 / 架构 | 6.18.40.1-microsoft-standard-WSL2 / x86_64 |
+| WSL glibc / gcc | 2.43 / 15.2 |
+| WSL 资源 | 22 vCPU、15796 MB 内存、`/dev/shm` 7.8 GB |
+| 网络模式 | `.wslconfig`：`networkingMode=Mirrored`、`hostAddressLoopback=true` |
+| WSL→Windows 回环 | `127.0.0.1:<port>` TCP 实测连通（`/dev/tcp` 验证） |
+| `wsl.exe` 单次启动 | 159 / 162 / 169 / 174 / 229 ms |
+| 9P 目录样本 | `C:\Windows\System32` 4702 项 |
+| 9P 元数据代价（用户实测） | 5000 文件遍历 7.2–7.8 s；原生 Windows helper 53 ms（约 105x） |
+| DSH | 0.2.2-rc.1，profile `desktop` |
+
+由实测直接得出三条设计约束：
+
+1. `wsl.exe` 启动成本 160–230 ms ⇒ **绝不能**按文件操作起进程，只能每次 bash 工具调用起一次。
+2. WSL→Windows 的 `127.0.0.1` 直连可用 ⇒ Server 绑回环即可，无需 NAT 网关/端口转发。
+3. 9P 的痛点在**元数据**，因此缓存与批量元数据是收益核心，大文件顺序读写不是。
+
+## 3. 总体架构
+
+```
+┌─ Windows 宿主 (DSH Host, Node) ────────────────────────────────────┐
+│ plugin/dsh-wsl-shift（bundle 只插入一个 manager 行）               │
+│  · 生命周期：拉起/停止 server.exe、健康检查、doctor、失败降级       │
+│  · 每个 Agent：bash 工具（LocalBashExecutor 子类 → wsl.exe）       │
+│                + tools.restrict({deny:['pwsh']}) + 系统提示段       │
+│  · 文件工具不动：宿主进程原生 NTFS                                 │
+└──────────────┬────────────────────────────────────────────────────┘
+               │ spawn/kill；state 文件（%TEMP%\dsh-wsl-shift\*.json）
+               ▼
+┌─ dsh-wsl-shift-server.exe（Go，windows/amd64，仅标准库） ──────────┐
+│ 127.0.0.1:<随机端口>，X-DSH-Token，多盘白名单 C:/D:/E:…             │
+│ stat / readdir(FindFirstFileEx 批量元数据) / open / read / write /  │
+│ close / mkdir / rmdir / unlink / rename / truncate / health         │
+│ TTL 缓存 + 写失效；句柄表 + 空闲回收；slog 结构化日志               │
+│ 阶段三：ReadDirectoryChangesW → SSE /rpc/watch                      │
+└──────────────┬────────────────────────────────────────────────────┘
+               │ HTTP over 127.0.0.1（mirrored 网络，实测可达）
+               ▼
+┌─ WSL2 Ubuntu-26.04 ────────────────────────────────────────────────┐
+│ bash -lc "export LD_PRELOAD=~/.dsh-wsl-shift/lib/libdshhook.so; …"  │
+│   └─ git / rg / find / ls / gcc / gopls / node …（全部继承 hook）   │
+│ libdshhook.so = 薄 C 垫片（dlsym + 前缀判定 + 转发）                │
+│               + Go c-shared 核心（HTTP / fd 表 / memfd / 缓存 / 影子）│
+│ ~/.dsh-wsl-shift/{lib,shadow,config.json}                          │
+│ /dev/shm/dsh-{gocache,tmp,cargo}                                   │
+│ 阶段三：dsh-wsl-shift-wslagent（Go）SSE → 影子 → 原生 inotify       │
+└────────────────────────────────────────────────────────────────────┘
+```
+
+### 3.1 为什么两侧各做一部分
+
+- **Windows 侧**：GUI、编辑器、`read/write/edit/glob/grep` 工具都跑在宿主进程里，
+  直接使用 NTFS，**根本不经过 9P**，已经是全链路最快。
+- **WSL 侧**：只有命令行工具链（git/rg/find/ls/编译器/LSP）会被 9P 拖慢，也只把这部分搬过去。
+- 两端看的是**同一份 NTFS 文件**，所以既不需要同步、也不会出现“两个副本”。
+
+## 4. 数据流
+
+### 4.1 `ls -l /mnt/d/proj`
+
+```
+stat("/mnt/d/proj")            → 1 RPC（缓存后 0 RPC）
+opendir("/mnt/d/proj")         → Go 核心：查目录缓存 → miss 则 1 RPC readdir（条目自带元数据）
+                                 → 物化 ~/.dsh-wsl-shift/shadow/d/proj/<name>（目录真建，文件 touch 0444）
+                                 → 真实 opendir(shadow/d/proj) 返回 DIR*
+readdir()                      → 内核读本地目录项，零 RPC
+fstatat(dirfd, "a.c")          → dirfd → /proc/self/fd → shadow/d/proj/a.c → 还原 /mnt/d/proj/a.c
+                                 → 命中“父目录清单派生”的 stat 缓存，零 RPC
+```
+
+### 4.2 `cat a.txt`（≤ 4 MB）
+
+```
+open("/mnt/d/proj/a.txt", O_RDONLY) → 1 RPC open + 1 RPC read（全量）
+                                    → memfd_create + ftruncate(size) + fchmod + futimens
+                                    → 内容写入 memfd → 返回 memfd fd
+read / mmap                         → 纯本地内存
+close                               → close(memfd)
+```
+
+### 4.3 `echo hi > a.txt`
+
+```
+open(..., O_CREAT|O_WRONLY|O_TRUNC) → 1 RPC open（Windows 侧立即建出空文件）
+write                               → 写 memfd，记脏区
+close                               → 脏区合并 → 1 RPC write → 1 RPC close
+```
+
+### 4.4 `git status`（5000 文件仓库）
+
+```
+每个目录 1 次 opendir → 1 次 readdir RPC，目录内所有 lstat 由该次清单缓存命中
+写类操作（.git/index.lock、objects）→ memfd 缓冲 → close 回写
+```
+
+## 5. Hook 覆盖矩阵
+
+阶段：P1=MVP，P2=性能，P3=健壮性。
+
+| libc 函数 | 阶段 | 命中 `/mnt/<L>/*` 时的行为 | 备注 |
+|---|---|---|---|
+| `open`, `open64`, `openat`, `openat64`, `creat` | P1 | 目录→shadow 目录 fd；普通文件→memfd（≤阈值）或直通 fd；`O_CREAT/O_TRUNC/O_APPEND/O_EXCL` 本地实现后回写 | `O_CLOEXEC` 透传到 memfd |
+| `read`, `pread`, `pread64`, `readv` | P1 | memfd 本地读；直通 fd 调真实函数 | 物化后不再回源 |
+| `write`, `pwrite`, `pwrite64`, `writev` | P1 | 写 memfd 记脏；`fsync`/`close` 批量回写（≤4 MB/次） | 合并相邻脏区 |
+| `close` | P1 | 刷脏 → `close` RPC → 关 memfd | 失败写 stderr 一次并计数 |
+| `stat`, `stat64`, `lstat`, `lstat64`, `fstatat`, `fstatat64`, `newfstatat`, `__xstat`, `__lxstat`, `__fxstatat`, `statx` | P1 | stat 缓存（自身 + 父目录清单派生）→ miss 走 RPC | `statx` 填 mask |
+| `fstat`, `fstat64` | P1 | 表内 fd → 远端元数据；否则真实函数 | 保证 `stat(path)` 与 `fstat(fd)` 一致 |
+| `access`, `faccessat`, `faccessat2` | P1 | RPC stat 后判 R/W/X；只读属性 → `W_OK` 返 EACCES | |
+| `opendir` | P1 | 刷新影子（TTL）→ 真实 `opendir(shadow)` | **不 hook `readdir/closedir/seekdir/getdents`** |
+| `dup`, `dup2`, `dup3`, `fcntl(F_DUPFD*)` | P1 | 复制 fd 表条目 | 否则 dup 后读写绕过映射 |
+| `ftruncate`, `ftruncate64`, `truncate`, `truncate64` | P1 | memfd 截断 + 记脏 → 回写时 `truncate` RPC | |
+| `fsync`, `fdatasync` | P1 | 刷脏 + `fsync` RPC | 失败返 EIO |
+| `mkdir`, `mkdirat`, `rmdir`, `unlink`, `unlinkat` | P1 | RPC + 缓存失效 + 影子同步 | |
+| `rename`, `renameat`, `renameat2` | P1 | RPC + 两侧缓存/影子同步 | `RENAME_NOREPLACE` 映射 Windows 语义 |
+| `chdir`, `fchdir`, `getcwd` | 不 hook | 真实 `/mnt` 路径，`pwd` 真实 | 相对路径靠 `getcwd` + `/proc/self/fd` 还原 |
+| `lseek` | 不 hook | memfd 自身语义正确 | |
+| `mmap` | 不 hook | 小文件已全量物化 → 正确；大文件直通 → 9P 但正确 | 正确性优先 |
+| `realpath` | P2 | 词法规范化 + RPC 存在性校验 | 不解析宿主软链 |
+| `chmod`, `chown`, `utimensat`, `link`, `symlink`, `statfs` | P3 | 透传 9P（慢但正确）；`chmod` 可空返回 0 | |
+| `inotify_add_watch`, `inotify_rm_watch` | P3 | 远端 watch + 真实 watch 影子路径 | 需 `wslagent` |
+| `openat2` | 不覆盖 | 透传 9P | 用量极低，不猜 `RESOLVE_*` |
+| `io_uring`、直接 `syscall()`、静态链接（Go/musl）、容器、setuid | 不可能覆盖 | 仍走真实 `/mnt`（正确，性能同今天） | 见 `docs/limitations.md` |
+
+**统一安全网**：任何分发失败（连接失败、2 s 超时、5xx、协议错、内部错误）→ 计 `fallback`
+并调用真实函数。宁可慢，不可错。
+
+## 6. fd 映射状态机
+
+```
+                 open 命中 /mnt/<L>/*
+                         │
+               RPC open + stat（失败 → PASSTHROUGH）
+                         │
+       ┌─────────────────┼──────────────────────────┐
+       │ is_dir          │ size ≤ 4 MB              │ size > 4 MB / 超内存上限
+       ▼                 ▼                          ▼
+  [DIRPASS]        [MATERIALIZED]                [PASSTHROUGH]
+  真实 shadow 目录  memfd(size, mode, mtime)      真实 /mnt fd
+  记 remote_path    内容已全量写入                不进 fd 表
+       │                 │
+       │                 │ write / pwrite / ftruncate
+       │                 ▼
+       │             [DIRTY] ──fsync──► flush 脏区(RPC) ──► [MATERIALIZED]
+       │                 │
+       │                 └──close──► flush 脏区(RPC) → close(RPC)
+       │                              → close(memfd) ──► [CLOSED]
+       ▼
+  closedir / close ──► [CLOSED]
+
+  任何阶段 RPC 失败 → fallback 计数；已打开 fd 继续用 memfd 本地数据
+  fork：父进程 atfork 前刷脏；子进程（未 exec）整体退化为“不 hook”，直接调真实 libc
+  单进程 memfd 累计 > 512 MB → 新 open 一律 PASSTHROUGH（不驱逐已打开 fd）
+  进程退出：atexit 尽力刷脏（尽力而为，不保证）
+```
+
+关键取舍：**不驱逐已打开的 fd**。fd 一旦交给程序，就无法收回其本地内容；
+因此容量上限只影响“新开的文件”，而不是把已开文件的内存抢走。
+
+## 7. 影子目录与 readdir 时序
+
+```
+hook(ls/git/find)        libdshhook.so(Go 核心)        shadow tree          Server
+    │ opendir("/mnt/d/p") │                                │                  │
+    ├────────────────────►│ 1. 目录缓存 TTL 250 ms           │                  │
+    │                     │ 2. miss → RPC readdir ───────────────────────────────►│
+    │                     │◄──── 条目（name/mode/size/mtime 全带）────────────────┤
+    │                     │ 3. mkdir shadow/d/p；文件 touch 0444
+    │                     │ 4. 写 shadow/d/p/.dsh-meta（P2 跨进程复用）
+    │                     │ 5. 清单灌入本进程 stat 缓存
+    │                     │ 6. real opendir(shadow) ───────►│                  │
+    │◄── DIR*（真实 fd）───┤                                │                  │
+    │ readdir()           │ 内核直接读本地目录项（零 RPC）   │                  │
+    │ fstatat(dirfd,"a")  │ 7. dirfd → readlink(/proc/self/fd) → /mnt/d/p/a
+    │                     │ 8. stat 缓存命中（零 RPC）；miss → RPC 回填
+```
+
+规则：
+
+- 影子目录只是**目录项的形状**：目录真实创建，普通文件 0 字节 `0444`
+  （即使被误读也只会失败，不会静默返回空内容）。
+- 目录 TTL 到期、或发生写操作后，下一次 `opendir` 重新拉取。
+- 单目录条目上限 20 万，防止 inode 爆炸。
+- 影子根：`~/.dsh-wsl-shift/shadow/<letter>/<path>`，与 `/mnt/<letter>` 一一镜像。
+- 进程内缓存 TTL 250 ms，短于 Server 的 500 ms；写操作立即失效本进程相关路径，
+  Server 侧同时失效自身缓存。跨进程最多滞后 250 ms。
+
+## 8. 协议（Windows Server）
+
+默认 JSON；Go 核心带 `Accept: application/x-dsh-kv` 时改用 `k=v\n` 行格式 + 表单请求体
+（C 侧不解析 JSON，是性能考量，不是能力缺失）。
+
+| 方法 | 路径 | 请求 | 响应 |
+|---|---|---|---|
+| GET | `/health` | — | 版本、uptime、drives、缓存命中率、句柄数 |
+| POST | `/rpc/stat` | `drive,path` | `mode,size,mtime_ns,atime_ns,ctime_ns,ino,is_dir,is_link` |
+| POST | `/rpc/readdir` | `drive,path` | `name_len\tmode\tsize\tmtime\tino\tname` 流 |
+| POST | `/rpc/open` | `drive,path,flags` | `handle_id,size,mode,is_dir` |
+| POST | `/rpc/read` | `handle_id,offset,length` | `application/octet-stream` |
+| POST | `/rpc/write` | `handle_id,offset` + 原始 body | `written=N` |
+| POST | `/rpc/close` `/truncate` `/mkdir` `/rmdir` `/unlink` `/rename` | 同上 | `ok=1` |
+| GET | `/rpc/watch`（P3） | `drive,path` | SSE：`op,path,is_dir` |
+
+请求头统一带 `X-DSH-Token`；每个请求记 `req id`、盘符、路径、耗时到 slog。
+
+## 9. WSL 侧实现（`libdshhook.so`）
+
+### 9.1 分工
+
+- **C 垫片**（约 400–500 行）：
+  1. `dlsym(RTLD_NEXT, …)` 解析真实函数指针（首次缓存）；
+  2. `(dirfd, path)` → 绝对路径：`AT_FDCWD` 用**裸 syscall** `getcwd`；否则通过
+     `/proc/self/fd/N` **裸 `readlink`**（避开自身 hook）；命中 shadow 前缀则还原成 `/mnt/<L>`；
+  3. 词法规范化后判定 `/mnt/[a-z]/` 前缀；
+  4. 命中 → 调 `//export dsh_*`；`errno` 严格保存/恢复；
+  5. 守卫：线程局部 `in_hook` 防重入、fork 子进程、宿主为 Go 二进制 → 全部直接走真实函数。
+- **Go 核心**（约 2500–3500 行）：HTTP 客户端（连接池）、fd 表、memfd 创建/预读/回写、
+  脏区合并、stat 合成、`struct stat`/`struct statx` 填充、影子目录与 `.dsh-meta`、
+  两级缓存、统计与 `DSH_SHIFT_DEBUG/STATS`。
+
+**天然无递归**：Go 侧所有文件操作走 raw syscall（Go 运行时不调用 libc），
+读配置、写影子目录都不会被自己的 hook 拦截。
+
+### 9.2 两个必须处理的坑
+
+1. **宿主本身是 Go 二进制**：cgo 动态链接的 Go 程序会被 `LD_PRELOAD` 加载，两个 Go runtime
+   同进程会崩。垫片 constructor 解析 `/proc/self/exe` 的 ELF notes，发现 `Go` build-id
+   → 打印一次告警，所有 interposer 直通 libc，完全不初始化 Go 核心。
+2. **fork 未 exec**：Go runtime 不支持 fork 子进程内继续跑 Go。`pthread_atfork` 子进程处理器
+   置 `unhooked=1`，子进程全部直通（慢但正确）；`fork+exec` 不受影响。
+
+### 9.3 路径判定
+
+- 绝对路径：必须 `/mnt/<单字母>/`（a–z），`/mnt/wsl`、`/mnt/wslg` 不拦。
+- 相对路径：`AT_FDCWD` → `getcwd()` 拼接；其他 dirfd → `/proc/self/fd/N` 还原，
+  shadow 前缀映射回 `/mnt/<L>`。
+- `..`/`.`：词法折叠；不解析宿主软链（Windows 侧软链极少，阶段二再做）。
+- 任何解析失败 → 视为未命中，调真实函数。
+
+## 10. 安全模型
+
+- Server 只监听 `127.0.0.1`（不是 `0.0.0.0`），仅本机可连。
+- `X-DSH-Token` 常数时间比较；token 由插件随机生成，经 `0600` 配置文件传入 WSL。
+- 盘符白名单（`--drives`），请求必须带 `drive` 且为单字母；`path` 必须以 `/` 开头，
+  按段拒绝 `..`，再做 `Clean`；拼成 `\\?\C:\…` 长路径形式。
+- 句柄 5 分钟空闲回收，进程退出时全关；Server 退出时清理 state 文件。
+- WSL 侧配置文件 `0600`，影子目录只读占位。
+
+## 11. 插件层：怎么把工具搬进 WSL
+
+### 11.1 挂载方式（沿用已验证范式）
+
+不替换宿主 `ctx.shell`（会与 `sessionController` 启动时序冲突，`dsh-bash-env` 已踩过），
+而是在**每个 Agent 自己的 ctx** 上：
+
+1. `agent.ctx.isolate('shell')` 隔离域里实例化 `LocalBashExecutor` 子类；
+2. `execute()` 改为 `executeArgv(spec, [wsl.exe, '-d', distro, '--', '/bin/bash', '-lc', preamble + command])`；
+3. `agent.ctx.tools.register(bashTool)`；
+4. `agent.ctx.tools.restrict({ deny: ['pwsh'] })`（disposer 登记到进程级表，防热重载残留死限制）；
+5. `agent.ctx.systemPrompt.section(...)` 说明路径与加速边界。
+
+### 11.2 preamble
+
+```bash
+export LD_PRELOAD="$HOME/.dsh-wsl-shift/lib/libdshhook.so"
+export DSH_SHIFT_ENDPOINT=http://127.0.0.1:<port> DSH_SHIFT_TOKEN=<token>
+export GOCACHE=/dev/shm/dsh-gocache TMPDIR=/dev/shm/dsh-tmp GOTMPDIR=/dev/shm/dsh-tmp
+export CARGO_TARGET_DIR=/dev/shm/dsh-cargo
+cd '<posix cwd>' || exit 1
+<command>
+```
+
+`LD_PRELOAD` 在 bash 启动**之后**导出：登录 shell 自身的启动文件不做拦截（更快更安全），
+所有子进程继承。
+
+### 11.3 文件工具为什么不搬
+
+`read/write/edit/glob/grep` 运行在宿主 Node 进程里，直接读写 NTFS，**从不经过 9P**。
+把它们改到 WSL 只会增加每次调用 160 ms 以上的 `wsl.exe` 启动与一跳转发。
+提供 `fileToolsInWsl` 开关（默认关闭）留给特殊需求。
+
+### 11.4 降级策略
+
+Server 起不来 / WSL 不可用 / 自检失败 → **不挂 bash、不 restrict pwsh**，只写日志与提示段。
+会话永远保留可用终端；下次 `/wsl-shift restart` 可重试。
+
+## 12. 失败模式与回落
+
+| 失败 | 表现 | 处理 |
+|---|---|---|
+| Server 未启动 / 已崩溃 | 连接拒绝 | 所有 hook 直通真实 9P；命令正常但慢；doctor 显示异常 |
+| 请求超时（2 s） | 同上 | 计 fallback，直通 |
+| 单个 RPC 5xx | 该操作失败 | 对 stat/readdir 直通；对写操作返回 EIO 并告警 |
+| WSL 重启 / 网络抖动 | 连接断开 | 下次请求重连；进程内缓存继续服务已打开文件 |
+| 影子目录损坏 | 目录列举异常 | 删除该目录影子后重建 |
+| 内存上限 | 新文件变慢 | 新 open 走 PASSTHROUGH |
+| 插件被禁用 | — | 撤销注册/限制 → 停 server → 删 state 文件；影子目录保留 |
+
+## 13. 性能模型（预期）
+
+| 场景 | 9P 直连 | 本方案（冷） | 本方案（热） |
+|---|---|---|---|
+| 单次 stat | ~1–1.5 ms | ~0.2–0.4 ms（TCP+NTFS） | ~5–20 µs（缓存） |
+| 目录列举（N 项） | N 次 RPC | 1 次 RPC + N 次本地 touch | 0 RPC |
+| 目录内 N 次 lstat | N 次 RPC | 0（清单派生缓存） | 0 |
+| 小文件重复读 | 每次 9P | 首次全量下载 | 全本地 memfd，P99 < 100 µs |
+| 大文件顺序读 | 9P | 直通 9P | 直通 9P（不变） |
+
+真正的收益来自**元数据密集**场景（git status、find、ls -lR、LSP 索引），
+而不是大文件吞吐，这与用户实测结论一致。
+
+## 14. 阶段划分
+
+- **阶段一（MVP）**：Server 全量元数据/IO、Go 核心 hook（矩阵 P1）、影子目录、插件挂载、
+  e2e、3x 验收。
+- **阶段二（性能）**：清单派生 stat 缓存、`.dsh-meta` 跨进程复用、`realpath` 词法化、
+  连接池、`/dev/shm` 环境、文件工具路径互译、10x 基准报告。
+- **阶段三（健壮性）**：`wslagent` + `ReadDirectoryChangesW` + SSE + 影子增量 +
+  `inotify_add_watch` 重定向 + 断线重连 + doctor + 设置页。
+
+## 15. 目录结构
+
+```
+cmd/dsh-wsl-shift-server/    Windows HTTP Server（//go:build windows）
+cmd/dsh-wsl-shift-wslagent/  WSL 事件循环（阶段三）
+cmd/hook/                    c-shared：C 垫片 + Go 核心
+cmd/hook/csrc/               C 头文件与契约注释
+internal/proto|winfs|server|cache|hook/   可单测的核心
+plugin/                      dsh 插件层（bundle + manager + bash 工具）
+scripts/                     setup-wsl-go / build / e2e / verify-hook / bench
+docs/                        architecture / limitations / benchmark
+```

@@ -1,0 +1,22 @@
+# 构建产物（安装前跑 scripts/build.ps1 生成）
+dist/
+*.exe
+*.so
+*.dll
+*.dylib
+*.test
+*.out
+
+# 运行期状态
+node_modules/
+.dsh-wsl-shift/
+*.log
+tmp/
+*.tmp
+state.json
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
