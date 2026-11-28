@@ -35,8 +35,8 @@ import "C"
 import (
 	"os"
 	"sync"
-	"time"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/xiaoy/dsh-wsl-shift/internal/proto"
@@ -334,6 +334,19 @@ func dsh_fsync(fd C.int, outErr *C.int) C.int {
 	return 1
 }
 
+//export dsh_inotify_add
+func dsh_inotify_add(fd C.int, path *C.char, mask C.uint32_t) C.int {
+	if path == nil {
+		return -1
+	}
+	return C.int(inotifyAddWatch(int(fd), C.GoString(path), uint32(mask)))
+}
+
+//export dsh_inotify_rm
+func dsh_inotify_rm(fd C.int, wd C.int) C.int {
+	return C.int(inotifyRmWatch(int(fd), int(wd)))
+}
+
 //export dsh_stats
 func dsh_stats(buf *C.char, n C.size_t) C.int {
 	if buf == nil || n == 0 {
@@ -342,9 +355,11 @@ func dsh_stats(buf *C.char, n C.size_t) C.int {
 	h, m, f, r := Stats()
 	_, rns, oc, ons := Timings()
 	ch, cm := ContentStats()
+	ia, ie := InotifyStats()
 	line := "hits=" + itoa64(h) + " misses=" + itoa64(m) + " fallbacks=" + itoa64(f) + " rpc=" + itoa64(r) +
 		" rpc_ms=" + ftoaMs(rns) + " op=" + itoa64(oc) + " op_ms=" + ftoaMs(ons) +
-		" chit=" + itoa64(ch) + " cmiss=" + itoa64(cm)
+		" chit=" + itoa64(ch) + " cmiss=" + itoa64(cm) +
+		" iwatch=" + itoa64(ia) + " ievent=" + itoa64(ie)
 	for _, row := range TopRPC(5) {
 		line += " | " + row.Op + "=" + itoa64(row.Calls) + "/" + itoa64(row.Ms) + "ms"
 	}

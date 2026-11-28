@@ -68,7 +68,7 @@ func (s *Server) handleReaddir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := cache.Key(drive, slashPath)
-	entries, ok := s.meta.GetDir(key)
+	entries, ageMs, ok := s.meta.GetDirAge(key)
 	if !ok {
 		var err error
 		entries, err = readDir(winPath, drive, slashPath)
@@ -85,6 +85,8 @@ func (s *Server) handleReaddir(w http.ResponseWriter, r *http.Request) {
 	}
 	if wantsKV(r) {
 		body := proto.EncodeEntriesKV(entries)
+		// 告诉客户端这条清单缓存了多久：客户端据此判断能否用它推断“文件不存在”。
+		w.Header().Set("X-DSH-Age-Ms", strconv.FormatInt(ageMs, 10))
 		w.Header().Set("Content-Type", proto.ContentKV)
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		w.WriteHeader(http.StatusOK)
@@ -102,7 +104,7 @@ func (s *Server) handleReaddir(w http.ResponseWriter, r *http.Request) {
 	for _, e := range entries {
 		out = append(out, jsonEntry{Name: e.Name, Mode: e.Mode, Size: e.Size, MtimeNs: e.MtimeNs, Ino: e.Ino})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "entries": out})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "age_ms": ageMs, "entries": out})
 }
 
 func joinSlash(dir, name string) string {

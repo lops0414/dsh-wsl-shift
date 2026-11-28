@@ -29,6 +29,8 @@ WSL2
          - 小文件整块进 memfd（连 mmap 都正确）
          - opendir 物化影子目录，readdir 全本地
          - 元数据缓存：目录清单一次拉全，逐个 stat 全命中
+         - inotify 桥接：远端 ReadDirectoryChangesW → SSE → 改写影子条目
+           → 内核投递真实 IN_CREATE/IN_MODIFY/IN_MOVED_FROM/IN_MOVED_TO
 ```
 
 关键设计取舍写在仓库的 `docs/architecture.md`，已知限制在 `docs/limitations.md`。

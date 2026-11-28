@@ -81,5 +81,19 @@ func (c *contentCache) Put(drive byte, slashPath string, data []byte, size, mtim
 	c.mu.Unlock()
 }
 
+// drop 让某个路径的内容立刻失效（收到远端变更事件时调用）。
+func (c *contentCache) drop(drive byte, slashPath string) {
+	if c == nil {
+		return
+	}
+	key := contentKey(drive, slashPath)
+	c.mu.Lock()
+	if old, ok := c.items[key]; ok {
+		c.bytes -= int64(len(old.data))
+		delete(c.items, key)
+	}
+	c.mu.Unlock()
+}
+
 // 编译期确认 proto 仍被引用（元数据在调用处使用）。
 var _ = proto.ModeReg

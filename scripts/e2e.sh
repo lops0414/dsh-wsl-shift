@@ -89,7 +89,77 @@ else
   echo "  FAIL hits 计数出现"
 fi
 
-rm -rf "$WORK"
+echo "[8] inotify 桥接（远端改动 → 原生 inotify 事件）"
+
+WATCH_DIR="$WORK/watch"
+mkdir -p "$WATCH_DIR"
+WATCH_SRC="$WORK/watch_test.c"
+WATCH_BIN="$WORK/watch_test"
+cat > "$WATCH_SRC" <<'CEOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/inotify.h>
+#include <poll.h>
+int main(int argc, char **argv) {
+	int fd = inotify_init1(IN_NONBLOCK);
+	if (fd < 0) return 1;
+	int wd = inotify_add_watch(fd, argv[1], IN_CREATE|IN_DELETE|IN_MODIFY|IN_MOVED_FROM|IN_MOVED_TO|IN_ATTRIB);
+	if (wd < 0) return 2;
+	int want = atoi(argv[3]);
+	struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+	unsigned seen = 0;
+	for (;;) {
+		struct timespec now; clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec - t0.tv_sec >= atoi(argv[4])) break;
+		struct pollfd p = { .fd = fd, .events = POLLIN };
+		if (poll(&p, 1, 100) <= 0) continue;
+		char buf[8192] __attribute__((aligned(__alignof__(struct inotify_event))));
+		ssize_t n = read(fd, buf, sizeof(buf));
+		for (char *q = buf; q < buf + n; ) {
+			struct inotify_event *ev = (struct inotify_event *)q;
+			if (ev->len && strcmp(ev->name, argv[2]) == 0) {
+				if (ev->mask & IN_CREATE) seen |= 1;
+				if (ev->mask & (IN_MODIFY|IN_ATTRIB)) seen |= 2;
+				if (ev->mask & (IN_MOVED_TO|IN_MOVED_FROM)) seen |= 4;
+			}
+			q += sizeof(struct inotify_event) + ev->len;
+		}
+		if ((seen & want) == want) { printf("OK %u\n", seen); return 0; }
+	}
+	printf("MISS %u\n", seen);
+	return 3;
+}
+CEOF
+if gcc -O1 -include string.h -include time.h -o "$WATCH_BIN" "$WATCH_SRC" 2>/dev/null; then
+  "$WATCH_BIN" "$WATCH_DIR" target.txt 3 8 > "$WORK/watch.out" 2>&1 &
+  WATCH_PID=$!
+  sleep 1.5
+  echo hello > "$WATCH_DIR/target.txt"
+  wait $WATCH_PID 2>/dev/null
+  if grep -q '^OK' "$WORK/watch.out"; then
+    pass=$((pass + 1)); echo "  ok   inotify 收到 create/modify"
+  else
+    fail=$((fail + 1)); echo "  FAIL inotify 事件（$(cat "$WORK/watch.out" 2>/dev/null | tr '\n' ' ')）"
+  fi
+  # 重命名应合成 IN_MOVED_FROM/IN_MOVED_TO
+  "$WATCH_BIN" "$WATCH_DIR" moved.txt 4 8 > "$WORK/watch2.out" 2>&1 &
+  WATCH_PID=$!
+  sleep 1.5
+  echo seed > "$WATCH_DIR/old.txt"
+  sleep 0.4
+  mv "$WATCH_DIR/old.txt" "$WATCH_DIR/moved.txt"
+  wait $WATCH_PID 2>/dev/null
+  if grep -q '^OK' "$WORK/watch2.out"; then
+    pass=$((pass + 1)); echo "  ok   inotify 收到重命名"
+  else
+    fail=$((fail + 1)); echo "  FAIL inotify 重命名（$(cat "$WORK/watch2.out" 2>/dev/null | tr '\n' ' ')）"
+  fi
+else
+  echo "  skip gcc 不可用，跳过 inotify 检查"
+fi
+
+rm -rf "$WORK" 2>/dev/null || true
 echo "----------------------------------------"
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

@@ -13,9 +13,9 @@ package main
 
 import (
 	"encoding/binary"
-	"time"
 	"net/url"
 	"sync"
+	"time"
 
 	"github.com/xiaoy/dsh-wsl-shift/internal/proto"
 )

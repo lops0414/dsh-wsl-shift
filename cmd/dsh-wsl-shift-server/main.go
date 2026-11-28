@@ -44,7 +44,7 @@ func run() error {
 		drivesFlag  = flag.String("drives", "", "comma separated drive letters (default: all logical drives)")
 		wsDrive     = flag.String("workspace-drive", "", "current session workspace drive, e.g. D")
 		wsPath      = flag.String("workspace-path", "", "current session workspace path in slash form, e.g. /contribute/proj")
-		cacheTTL    = flag.Duration("cache-ttl", 500*time.Millisecond, "metadata cache TTL (0 disables)")
+		cacheTTL    = flag.Duration("cache-ttl", 50*time.Millisecond, "metadata cache TTL (0 disables)")
 		token       = flag.String("token", "", "shared token (generated when empty)")
 		stateFile   = flag.String("state-file", "", "write listen port / token to this file after start")
 		logLevel    = flag.String("log-level", "info", "debug|info|warn|error")

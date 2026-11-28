@@ -153,7 +153,7 @@ close                               → 脏区合并 → 1 RPC write → 1 RPC c
 | `chdir` `fchdir` `getcwd` | 不 hook | 真实 `/mnt` 路径，`pwd` 真实 | 相对路径靠 `getcwd` + `/proc/self/fd` 还原 |
 | `realpath` | P2 | 词法规范化 + 存在性校验 | 不解析宿主软链 |
 | `chmod` `chown` `utimensat` `link` `symlink` `statfs` | P3 | 透传 9P | |
-| `inotify_add_watch` `inotify_rm_watch` | P3 | 远端 watch + 真实 watch 影子路径 | 需 `wslagent` |
+| `inotify_add_watch` `inotify_rm_watch` | P3（已实现） | watch 挂在影子目录的同名条目上 + 订阅服务端 `/rpc/watch`；远端事件到达时改写影子条目，由内核投递真实 `IN_*` | 详见 §5.2 |
 | `openat2` | 不覆盖 | 透传 9P | 用量极低 |
 | `io_uring`、直接 `syscall()`、静态链接（Go/musl）、Rust raw syscall（uutils）、容器、setuid | 不可能覆盖 | 仍走真实 `/mnt`（正确，性能同今天） | 见 `docs/limitations.md` |
 
@@ -192,6 +192,58 @@ open/stat 调用
 
 服务端另有一层内容缓存（按 `size+mtime` 校验，TTL 10s）：重复 grep 同一批文件时，
 RPC 仍会发出，但不再触碰 NTFS，实测把 `listwithdata` 从 8 ms/目录降到 1 ms/目录。
+
+## 5.2 阶段三：远端变更 → 原生 inotify
+
+目标：让 WSL 里的程序（编辑器、构建监听、`inotifywait`、`chokidar`、`watchman` 客户端）
+在 `/mnt/<drive>` 上拿到**真正的 inotify 事件**，而不是轮询。
+
+```
+程序 inotify_add_watch(fd, "/mnt/d/proj", mask)
+   │
+   ├─ C 垫片：resolve 到 /mnt/<盘> → Go 核心 dsh_inotify_add
+   │
+   ├─ Go：① 确保影子条目存在（目录→物化影子目录，文件→0 字节占位）
+   │       ② 在**影子路径**上挂真实 inotify_add_watch（裸 syscall 254）
+   │       ③ 向 Server 订阅 GET /rpc/watch?drive=D&path=/proj
+   │
+Server：每个订阅根一个 ReadDirectoryChangesW（子树 + 全量过滤）
+   │      事件 → 失效自己的元数据/内容缓存 → 扇出给所有订阅者（SSE）
+   │
+   └─ Go：收到 SSE 事件 → 失效本进程缓存 → **改写影子条目**
+            add    → 建文件/建目录
+            modify → 写 1 字节再截断（内核发 IN_MODIFY）
+            remove → 删条目（IN_DELETE）
+            rename → rename_old 暂存 + rename_new 时对影子做真实 rename
+                     （内核因此发出 IN_MOVED_FROM / IN_MOVED_TO，而不是删+建）
+   → 内核把事件投递给程序，事件名与真实文件名一致
+```
+
+要点与取舍：
+
+- **不注入内核事件**：我们没有（也不允许）FUSE，所以走“影子条目 + 真实 watch”这条路，
+  程序看到的是内核发出的真事件，`IN_ISDIR`、事件名、`wd` 语义都正确。
+- **去抖 100ms**：Windows 一次写常常连发 modify/rename 多条，去抖后程序不会被事件风暴刷屏。
+- **rename 配对**：`ReadDirectoryChangesW` 没有 cookie，只能按“300ms 内出现 rename_new”配对，
+  配对成功就做真实 rename（得到 MOVED_FROM/TO），否则 400ms 后按删除处理。
+- **断线重连**：SSE 断开（Server 重启、端口/token 变化）后按 200ms→5s 退避重连；
+  断线期间远端变更会丢，程序只是“没收到通知”（与不装插件时轮询语义一致），不会读到错数据。
+- **成本**：只有调用 `inotify_add_watch` 的进程才会建 SSE 连接；普通命令零开销。
+
+## 5.3 一条必须记住的正确性教训
+
+阶段二为了省 RPC，曾用“父目录清单里没有这个名字 ⇒ 返回 ENOENT”做负查找。
+这在基准里很漂亮（rg 少 250 次 RPC），但**是错的**：清单可能比磁盘旧，
+而 gcc/ld 生成输出文件的最后一步可能走我们拦不到的路径（`O_TMPFILE`/`linkat`），
+于是 `gcc -o out ... && ls out` 会报 “No such file or directory”——文件明明在。
+
+现在的规则：
+
+- 只有**服务端明确回 ENOENT** 的权威结论才进负缓存（TTL 250ms）；
+- 目录清单只用于“填充已知存在的条目”，绝不用于否定存在性；
+- 服务端目录清单缓存 TTL 降到 50ms（`cacheTtlMs`），hook 侧清单派生缓存 TTL 2s。
+
+代价是 git status 从 9.9x 降到 ~7.7x、rg 少几个点；这条代价必须付。
 
 ## 6. fd 映射状态机
 
@@ -268,7 +320,7 @@ hook(ls/git/find)        libdshhook.so(Go 核心)        shadow tree          Se
 | POST | `/rpc/read` | `handle_id,offset,length` | `application/octet-stream` |
 | POST | `/rpc/write` | `handle_id,offset` + 原始 body | `written=N` |
 | POST | `/rpc/close` `/truncate` `/mkdir` `/rmdir` `/unlink` `/rename` | 同上 | `ok=1` |
-| GET | `/rpc/watch`（P3） | `drive,path` | SSE：`op,path,is_dir` |
+| GET | `/rpc/watch`（P3，已实现） | `drive,path`（query） | SSE：`event: change` + `data: op=<add\|remove\|modify\|rename_old\|rename_new> drive=<D> path=</x>`，每 20s 一条 `: ping` |
 
 `/rpc/listwithdata` 的帧格式（小端）：
 

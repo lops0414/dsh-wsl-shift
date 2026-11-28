@@ -29,7 +29,7 @@ export function defaultConfig() {
     // 允许访问的盘符；留空自动探测。
     drives: [],
     // 元数据缓存 TTL（毫秒）。
-    cacheTtlMs: 500,
+    cacheTtlMs: 50,
     // 小文件整块物化阈值（字节）。
     smallFileThresholdBytes: 4 * 1024 * 1024,
     // 单进程 memfd 上限（字节）。

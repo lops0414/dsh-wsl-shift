@@ -31,6 +31,24 @@ Go（默认 `CGO_ENABLED=0`）、Rust musl、部分 BusyBox 等静态二进制**
 规避建议：需要极限性能时用 GNU 对应实现（本机已装 `gnu-coreutils`：`gnuls`/`gnustat`；
 `grep`/`find`/`du` 本身就是 GNU 版），或接受现状——10~90x 的收益已经覆盖日常主力命令。
 
+### 1.1.2 inotify 的保真度（阶段三）
+
+`inotify_add_watch` 在 `/mnt/<盘>` 上已经可用，但事件由「远端 watcher + 影子目录」合成，
+不是内核直接盯着 9P 目录，因此有以下边界：
+
+| 项 | 现状 |
+|---|---|
+| 事件类型 | `IN_CREATE` `IN_DELETE` `IN_MODIFY` `IN_ATTRIB` `IN_MOVED_FROM` `IN_MOVED_TO` `IN_ISDIR` 都会发；`IN_CLOSE_WRITE` `IN_OPEN` `IN_ACCESS`（纯本地行为）由内核对影子文件产生，不会跟随远端 |
+| 延迟 | 毫秒级（SSE 往返 + 100ms 去抖），不是微秒级 |
+| 断线 | Server 重启/端口变化会断开 SSE，自动退避重连（200ms→5s）；断线期间的远端变更会丢，只影响“通知”，不影响读到正确内容 |
+| 监视范围 | 只覆盖 `/mnt/<盘>` 下的路径；影子目录本身在 ext4 上，不占 9P |
+| 递归 | `inotify` 本身不递归；本插件对**目录**订阅会带子树（同 inotify 语义：只报该目录直接子项） |
+
+### 1.1.3 目录清单不能推断“不存在”
+
+从旧清单推断某文件不存在会让 `gcc -o out` 之后立刻 `ls out` 报 ENOENT（文件其实存在）。
+现在只信服务端明确返回的 ENOENT，清单只用于填充“存在”的条目。详见 `architecture.md` §5.3。
+
 ### 1.2 `io_uring`
 
 `io_uring` 的内核提交路径不经过 libc，完全不受 hook 影响。目前常见工具链（git、rust、node）

@@ -65,16 +65,22 @@ func ensureShadowDir(drive byte, slash string) (string, error) {
 
 // readdirRemote 拉取远端目录条目。
 func readdirRemote(drive byte, slash string) ([]proto.DirEntry, int32) {
+	entries, _, errno := readdirRemoteAge(drive, slash)
+	return entries, errno
+}
+
+// readdirRemoteAge 额外返回这条清单在服务端缓存了多少毫秒。
+func readdirRemoteAge(drive byte, slash string) ([]proto.DirEntry, int64, int32) {
 	form := formFor(drive, slash)
-	data, errno := rpcRaw("readdir", form)
+	data, ageMs, errno := rpcRawAge("readdir", form)
 	if errno != 0 {
-		return nil, errno
+		return nil, 0, errno
 	}
 	entries, err := proto.DecodeEntries(data)
 	if err != nil {
-		return nil, int32(proto.ErrnoIO)
+		return nil, 0, int32(proto.ErrnoIO)
 	}
-	return entries, 0
+	return entries, ageMs, 0
 }
 
 // refreshShadowDir 用远端清单重建影子目录（创建缺失项、删除多余项）。

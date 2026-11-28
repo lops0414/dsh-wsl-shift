@@ -90,6 +90,8 @@ static ssize_t (*real_lgetxattr)(const char *, const char *, void *, size_t);
 static ssize_t (*real_listxattr)(const char *, char *, size_t);
 static ssize_t (*real_llistxattr)(const char *, char *, size_t);
 static ssize_t (*real_readlink)(const char *, char *, size_t);
+static int (*real_inotify_add_watch)(int, const char *, uint32_t);
+static int (*real_inotify_rm_watch)(int, int);
 static ssize_t (*real_readlinkat)(int, const char *, char *, size_t);
 
 static void load_symbols(void) {
@@ -126,6 +128,8 @@ static void load_symbols(void) {
 	LOAD(llistxattr);
 	LOAD(readlink);
 	LOAD(readlinkat);
+	LOAD(inotify_add_watch);
+	LOAD(inotify_rm_watch);
 #undef LOAD
 }
 
@@ -678,6 +682,47 @@ int __fxstat64(int ver, int fd, struct stat64 *buf) {
 int __fxstatat64(int ver, int dirfd, const char *path, struct stat64 *buf, int flags) {
 	(void)ver;
 	return fstatat(dirfd, path, (struct stat *)buf, flags);
+}
+
+/* ---------------- inotify ---------------- */
+
+/* 由 Go 核心实现（见 cmd/hook/inotify.go）：
+ *   - 成功：返回真实 inotify 实例上的 wd（watch 挂在影子路径上）；
+ *   - 失败：返回 -1，调用方回落到真实 inotify_add_watch，保证语义不变。
+ */
+int dsh_inotify_add(int fd, const char *abs, uint32_t mask);
+int dsh_inotify_rm(int fd, int wd);
+
+/* 契约：
+ *   - 路径不在 /mnt/<盘>、或 hook 未启用：直接真实调用。
+ *   - 在 /mnt/<盘>：把 watch 挂到影子目录里的同名条目上（远端变更由 SSE 驱动改写
+ *     影子条目，内核据此投递真实的 IN_* 事件），事件名与真实文件名一致。
+ *   - Go 侧任何失败（远端不存在、影子物化失败）→ 回落真实调用，程序拿到 9P 的原生行为。
+ */
+int inotify_add_watch(int fd, const char *path, uint32_t mask) {
+	char abs[PATH_MAX];
+	if (active() && path && resolve_mnt(AT_FDCWD, path, abs, sizeof(abs))) {
+		int wd = dsh_inotify_add(fd, abs, mask);
+		if (wd >= 0) {
+			return wd;
+		}
+	}
+	if (real_inotify_add_watch) {
+		return real_inotify_add_watch(fd, path, mask);
+	}
+	errno = ENOSYS;
+	return -1;
+}
+
+int inotify_rm_watch(int fd, int wd) {
+	if (active()) {
+		dsh_inotify_rm(fd, wd);
+	}
+	if (real_inotify_rm_watch) {
+		return real_inotify_rm_watch(fd, wd);
+	}
+	errno = ENOSYS;
+	return -1;
 }
 
 /* ---------------- readlink / readlinkat ---------------- */

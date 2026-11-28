@@ -18,12 +18,15 @@
 
 | 操作 | 直连 9P (ms) | 本插件 (ms) | 加速比 |
 |---|---|---|---|
-| `ls -lR`（GNU coreutils） | 5863 | 62 | **94.6x** |
-| `grep -rl needle --include=*.txt`（5000 文件全命中） | 6222 | 145 | **42.9x** |
-| `find -type f -printf '%s\n'`（逐条 stat） | 2653 | 70 | **37.9x** |
-| `du -s` | 2682 | 86 | **31.2x** |
-| `git status --porcelain`（干净仓库） | 1670 | 169 | **9.9x** |
-| `rg -l needle --glob '*.txt'` | 2297 | 1542 | 1.5x |
+| `ls -lR`（GNU coreutils） | 6263 | 68 | **92.1x** |
+| `grep -rl needle --include=*.txt`（5000 文件全命中） | 8579 | 148 | **58.0x** |
+| `find -type f -printf '%s\n'`（逐条 stat） | 2880 | 93 | **31.0x** |
+| `du -s` | 2869 | 99 | **29.0x** |
+| `git status --porcelain`（干净仓库） | 1863 | 243 | **7.7x** |
+| `rg -l needle --glob '*.txt'` | 2548 | 1521 | 1.7x |
+
+> 阶段三把「用目录清单推断不存在」的负查找删掉了（它会让 `gcc -o` 之后立刻 `ls` 报 ENOENT），
+> 因此 `git status` 从 9.9x 回落到 7.7x。这是**故意**用性能换正确性，详见 `architecture.md` §5.3。
 
 同一份数据在本地 ext4（`/dev/shm`）上的参考值：`ls -lR` 30 ms、`find` 20 ms、`rg -l` 16 ms、
 `git status` 33 ms。也就是说元数据类操作已经进入「比本地慢 2~4 倍」的区间，而不是 9P 的 100~300 倍。
@@ -60,7 +63,7 @@
 
 | 项 | 现状 | 原因 |
 |---|---|---|
-| `rg -l`（Rust） | 1.5x | rg 的 `--stats` 显示 `0.018s 搜索 / 1.43s 总时长`：时间几乎全在它的多线程 walker 里，而这些路径大量走裸 syscall（futex/epoll/nanosleep 占其系统调用时间 90%+），不经过 libc 包装，`LD_PRELOAD` 无从接管。同等工作量用 libc 的 C 探针实测 22~43 µs/文件（22~50x），`grep -rl` 43x 可作佐证。 |
+| `rg -l`（Rust） | 1.7x | rg 的 `--stats` 显示 `0.018s 搜索 / 1.43s 总时长`：时间几乎全在它的多线程 walker 里，而这些路径大量走裸 syscall（futex/epoll/nanosleep 占其系统调用时间 90%+），不经过 libc 包装，`LD_PRELOAD` 无从接管。同等工作量用 libc 的 C 探针实测 22~43 µs/文件（22~50x），`grep -rl` 43x 可作佐证。 |
 | `ls -lR`（uutils） | ~1.0x | uutils 的 `listxattr` 走裸 syscall，`ls -l` 每文件两次 9P xattr 查询。同一命令换成 GNU `ls` 就是 94.6x。建议装 `gnu-coreutils`（本机已有 `gnuls`）。 |
 | Go 静态二进制 | 1.0x | 静态链接不经过动态符号解析，`LD_PRELOAD` 天然无效。 |
 | `cat` 单个小文件 | 慢 2.5x | 进程启动 + 首次 TCP 连接开销；插件适合批量命令而非单次小操作。 |

@@ -26,6 +26,7 @@ type statItem struct {
 type dirItem struct {
 	entries []proto.DirEntry
 	expires int64
+	stored  int64 // 写入时间（UnixNano），用于判定「这条清单有多旧」
 }
 
 // Store 是并发安全的 TTL 缓存。
@@ -127,12 +128,32 @@ func (s *Store) PutDir(key string, entries []proto.DirEntry) {
 		return
 	}
 	s.mu.Lock()
-	s.dirs[key] = dirItem{entries: entries, expires: time.Now().Add(s.ttl).UnixNano()}
+	now := time.Now()
+	s.dirs[key] = dirItem{entries: entries, expires: now.Add(s.ttl).UnixNano(), stored: now.UnixNano()}
 	tooBig := len(s.stats)+len(s.dirs) > s.maxEntries
 	s.mu.Unlock()
 	if tooBig {
 		s.evict()
 	}
+}
+
+// GetDirAge 与 GetDir 相同，但额外返回这条清单缓存了多少毫秒。
+// 调用方用它判断「这份清单够不够新」——从旧清单推断“文件不存在”是不可靠的：
+// 别的进程可能刚创建了文件而我们没看见（实测 gcc/ld 用 O_TMPFILE+linkat 就绕过了拦截）。
+func (s *Store) GetDirAge(key string) ([]proto.DirEntry, int64, bool) {
+	if !s.Enabled() {
+		return nil, 0, false
+	}
+	now := time.Now().UnixNano()
+	s.mu.RLock()
+	item, ok := s.dirs[key]
+	s.mu.RUnlock()
+	if !ok || item.expires <= now {
+		s.misses.Add(1)
+		return nil, 0, false
+	}
+	s.hits.Add(1)
+	return item.entries, (now - item.stored) / int64(time.Millisecond), true
 }
 
 // Invalidate 失效给定键（stat 与目录清单都删）。

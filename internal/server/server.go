@@ -34,6 +34,7 @@ type Server struct {
 	meta    *cache.Store
 	content *contentCache
 	handles *handleTable
+	watch   *watchHub
 	mux     *http.ServeMux
 	started time.Time
 	reqSeq  atomic.Uint64
@@ -70,6 +71,7 @@ func New(cfg Config) (*Server, error) {
 		started: time.Now(),
 		drives:  drives,
 	}
+	s.watch = newWatchHub(s)
 	s.routes()
 	return s, nil
 }
@@ -209,6 +211,13 @@ func (r *statusRecorder) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// Flush 透传，保证 SSE（/rpc/watch）在中间件包装之后仍然能逐条推送。
+func (r *statusRecorder) Flush() {
+	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	hits, misses, entries := s.meta.Stats()
 	resp := map[string]any{
@@ -226,13 +235,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 			"misses":  misses,
 			"entries": entries,
 		},
-		"handles": s.handles.count(),
+		"handles":     s.handles.count(),
+		"watch_roots": s.watch.count(),
 	}
 	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
-	http.Error(w, "watch is not implemented until phase 3", http.StatusNotImplemented)
 }
 
 // ---- 参数解析 ----

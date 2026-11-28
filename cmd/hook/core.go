@@ -31,7 +31,7 @@ const (
 	defaultCap       = int64(512 << 20) // 512 MiB per process
 	defaultTTL       = 250 * time.Millisecond
 	dirTTLDefault    = 250 * time.Millisecond
-	listTTLDefault   = 10 * time.Second
+	listTTLDefault   = 2 * time.Second
 )
 
 // config 来自环境变量（由插件注入）。
@@ -153,17 +153,19 @@ func readConfigFile() (string, string, error) {
 // ---- 日志与统计 ----
 
 var (
-	logOnce   sync.Once
-	statMu    sync.Mutex
-	hits      int64
-	misses    int64
-	fallbacks int64
-	rpcCalls  int64
-	rpcNs     int64 // 累计 RPC 往返耗时（含等待）
+	logOnce     sync.Once
+	statMu      sync.Mutex
+	hits        int64
+	misses      int64
+	fallbacks   int64
+	rpcCalls    int64
+	rpcNs       int64 // 累计 RPC 往返耗时（含等待）
 	contentHit  int64
 	contentMiss int64
-	opCalls   int64 // 进入过 Go 的调用总数
-	opNs      int64 // 这些调用在 Go 里花的时间
+	inoAdds     int64
+	inoEvents   int64
+	opCalls     int64 // 进入过 Go 的调用总数
+	opNs        int64 // 这些调用在 Go 里花的时间
 )
 
 func logf(format string, args ...any) {
@@ -258,6 +260,13 @@ func ContentStats() (hit, miss int64) {
 	return contentHit, contentMiss
 }
 
+// InotifyStats 返回 inotify 桥接计数。
+func InotifyStats() (adds, events int64) {
+	statMu.Lock()
+	defer statMu.Unlock()
+	return inoAdds, inoEvents
+}
+
 // Stats 返回计数快照，供 atexit 输出。
 func Stats() (hitsN, missesN, fallbacksN, rpcN int64) {
 	statMu.Lock()
@@ -333,6 +342,57 @@ func rpc(op string, form url.Values) (proto.KV, int32) {
 //
 // Accept 仍然声明 KV：/rpc/read 直接回二进制（服务端不看 Accept），
 // /rpc/readdir 则需要 KV 条目流而不是 JSON。
+// rpcRawAge 与 rpcRaw 相同，但额外返回服务端标注的「这份清单缓存了多久（毫秒）」。
+// 只用于 readdir：清单太旧时不能拿它推断“文件不存在”。
+func rpcRawAge(op string, form url.Values) ([]byte, int64, int32) {
+	started := time.Now()
+	defer func() {
+		d := time.Since(started)
+		addRPC(d)
+		addRPCop(op, d)
+	}()
+	req, err := http.NewRequest(http.MethodPost, cfg.endpoint+"/rpc/"+op, nil)
+	if err != nil {
+		return nil, 0, proto.ErrnoInval
+	}
+	q := req.URL.Query()
+	for k, v := range form {
+		if len(v) > 0 {
+			q.Set(k, v[0])
+		}
+	}
+	req.URL.RawQuery = q.Encode()
+	req.Header.Set(proto.HeaderToken, cfg.token)
+	req.Header.Set("Accept", proto.ContentKV)
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, 0, proto.ErrnoTransport
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, 0, proto.ErrnoTransport
+	}
+	if resp.StatusCode != http.StatusOK {
+		if kv, perr := proto.ParseKV(body); perr == nil {
+			if e := kv.ErrnoOf(); e != nil {
+				var pe *proto.Error
+				if errors.As(e, &pe) {
+					return nil, 0, pe.Errno
+				}
+			}
+		}
+		return nil, 0, proto.ErrnoIO
+	}
+	var ageMs int64
+	if raw := resp.Header.Get("X-DSH-Age-Ms"); raw != "" {
+		if v, perr := strconv.ParseInt(raw, 10, 64); perr == nil {
+			ageMs = v
+		}
+	}
+	return body, ageMs, 0
+}
+
 func rpcRaw(op string, form url.Values) ([]byte, int32) {
 	started := time.Now()
 	defer func() {
@@ -522,6 +582,8 @@ var (
 	// 父目录清单里没有这个名字时直接返回 ENOENT，不必为每个不存在的
 	// .gitignore/.git/.jj 检查各发一次 RPC（实测占 rg 的 250+ 次 RPC）。
 	listing = make(map[string]map[string]struct{}, 256)
+	// listingAge 是清单在服务端缓存了多久（毫秒）。清单越旧，越不能拿它否定存在性。
+	listingAge = make(map[string]int64, 256)
 )
 
 // primeParentStats 拉取父目录清单，把同目录所有条目的元数据灌进缓存。
@@ -538,7 +600,7 @@ func primeParentStats(drive byte, slash string) {
 	if cfg.listTTL > 0 && nowNano()-last < int64(cfg.listTTL) {
 		return
 	}
-	entries, errno := readdirRemote(drive, parent)
+	entries, ageMs, errno := readdirRemoteAge(drive, parent)
 	if errno != 0 {
 		return
 	}
@@ -550,6 +612,8 @@ func primeParentStats(drive byte, slash string) {
 	primedMu.Lock()
 	primed[key] = nowNano()
 	listing[key] = names
+	// 服务端把这条清单缓存了 ageMs 毫秒：只有足够新的清单才能用来推断“不存在”。
+	listingAge[key] = ageMs
 	primedMu.Unlock()
 }
 
@@ -571,8 +635,14 @@ func knownMissing(drive byte, slash string) bool {
 	primedMu.Lock()
 	names, ok := listing[key]
 	fetchedAt := primed[key]
+	staleMs := listingAge[key]
 	primedMu.Unlock()
 	if !ok || cfg.listTTL <= 0 || nowNano()-fetchedAt > int64(cfg.listTTL) {
+		return false
+	}
+	// 清单在服务端就可能已经旧了（别的进程刚创建的文件我们看不到）。
+	// 超过 100ms 的清单一律不用于“不存在”判定，改为发一次单条 stat 确认。
+	if staleMs > 100 {
 		return false
 	}
 	_, present := names[name]
@@ -623,12 +693,16 @@ func statRemote(drive byte, slash string) (proto.Stat, int32) {
 		return st, 0
 	}
 	if negativeHit(key) {
+		if cfg.debug {
+			logf("stat neg-hit %c:%s", drive, slash)
+		}
 		return proto.Stat{}, int32(proto.ErrnoNoEnt)
 	}
-	if knownMissing(drive, slash) {
-		putNegative(key)
-		return proto.Stat{}, int32(proto.ErrnoNoEnt)
-	}
+	// 注意：这里**不**用父目录清单推断“文件不存在”。
+	// 清单可能比磁盘旧（别的进程、或用 O_TMPFILE/linkat 等我们拦不到的路径刚创建了文件），
+	// 据此返回 ENOENT 会让 gcc/ld 刚生成的输出文件“看不见”——这是数据正确性事故。
+	// 宁可多发一次 stat RPC：只有服务端明确回 ENOENT 才算不存在。
+
 	form := url.Values{}
 	form.Set("drive", string(drive))
 	form.Set("path", slash)
@@ -639,6 +713,11 @@ func statRemote(drive byte, slash string) (proto.Stat, int32) {
 	if errno != 0 {
 		if cfg.debug {
 			logf("stat %c:%s failed errno=%d", drive, slash, errno)
+		}
+		// 只有服务端**明确**回 ENOENT 才进负缓存：这是权威结论（不是从旧清单推断的），
+		// 能让 .gitignore/.git 这类反复探测的不存在路径省掉重复 RPC。
+		if errno == int32(proto.ErrnoNoEnt) {
+			putNegative(key)
 		}
 		return proto.Stat{}, errno
 	}

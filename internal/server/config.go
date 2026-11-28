@@ -56,7 +56,7 @@ func (c *Config) withDefaults() {
 		c.Listen = "127.0.0.1:0"
 	}
 	if c.CacheTTL == 0 {
-		c.CacheTTL = 500 * time.Millisecond
+		c.CacheTTL = 50 * time.Millisecond
 	}
 	if c.IdleTimeout == 0 {
 		c.IdleTimeout = 5 * time.Minute
