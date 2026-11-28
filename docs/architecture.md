@@ -149,9 +149,9 @@ close                               → 脏区合并 → 1 RPC write → 1 RPC c
 | `fsync` `fdatasync` | P1 | 强制回写 + `fsync` RPC | 失败返 EIO |
 | `mkdir` `mkdirat` `rmdir` `unlink` `unlinkat` `rename` `renameat` `renameat2` | P1 | RPC + 缓存失效 + 影子同步 | `renameat2` 非 0 标志回落 |
 | `getxattr` `lgetxattr` `listxattr` `llistxattr` | P1 | 直接返回 ENOTSUP | Windows 盘无有意义的 POSIX xattr；9P 上每次约 1.4ms，是最贵的元数据调用之一 |
-| `readlink` `readlinkat` | P2 | stat 缓存表明不是符号链接 → 立即 `EINVAL`；真链接交真实调用 | GNU `ls -l` 每文件问两次，rg 实测每文件两次；9P 上每次 ~1.7ms |
+| `readlink` `readlinkat` `__readlink_chk` | P2 | stat 缓存表明不是符号链接 → 立即 `EINVAL`；真链接交真实调用 | GNU `ls -l` 每文件问两次，rg 实测每文件两次；9P 上每次 ~1.7ms |
+| `realpath` `__realpath_chk` `canonicalize_file_name` | P2 | 词法规范化 + 一次 stat；不存在 → `ENOENT`；是符号链接或 stat 失败 → 交真实实现 | glibc 的 realpath 会对每层目录做 **libc 内部** `readlink`（`LD_PRELOAD` 拦不到），9P 上 500µs/次。rg 每文件调一次，这是它从 1.7x 提到 7.0x 的原因 |
 | `chdir` `fchdir` `getcwd` | 不 hook | 真实 `/mnt` 路径，`pwd` 真实 | 相对路径靠 `getcwd` + `/proc/self/fd` 还原 |
-| `realpath` | P2 | 词法规范化 + 存在性校验 | 不解析宿主软链 |
 | `chmod` `chown` `utimensat` `link` `symlink` `statfs` | P3 | 透传 9P | |
 | `inotify_add_watch` `inotify_rm_watch` | P3（已实现） | watch 挂在影子目录的同名条目上 + 订阅服务端 `/rpc/watch`；远端事件到达时改写影子条目，由内核投递真实 `IN_*` | 详见 §5.2 |
 | `openat2` | 不覆盖 | 透传 9P | 用量极低 |
@@ -229,6 +229,38 @@ Server：每个订阅根一个 ReadDirectoryChangesW（子树 + 全量过滤）
 - **断线重连**：SSE 断开（Server 重启、端口/token 变化）后按 200ms→5s 退避重连；
   断线期间远端变更会丢，程序只是“没收到通知”（与不装插件时轮询语义一致），不会读到错数据。
 - **成本**：只有调用 `inotify_add_watch` 的进程才会建 SSE 连接；普通命令零开销。
+
+## 5.2.1 符号链接（reparse point）
+
+WSL 在 NTFS 上把 symlink 存成 **`IO_REPARSE_TAG_LX_SYMLINK` reparse point**，
+Go 的 `os.FileInfo` 不会把它识别成 `ModeSymlink`（实测 `Lstat` 报普通文件、大小 0）。
+后果是 `ls -l` 少一个 `l`、`find -type l` 命中 0、`realpath` 返回链接自身。
+
+现在三处一起修：
+
+1. **stat**：`FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0` ⇒ `S_IFLNK`；
+2. **目录项**：`ModeFromAttrs` 同样把 reparse point 报成链接，`find -type l` 正确；
+3. **影子目录**：链接条目物化成**悬空符号链接**（只为让 `readdir` 的 `d_type=DT_LNK` 正确），
+   影子条目的“种类”（文件/目录/链接）一起参与增量刷新判断。
+
+**打开链接一律直通 9P**：Windows 侧打不开 WSL 的 LX reparse point（会 EIO），
+而 9P 本身能正确解析，所以 `cat link` 走慢路径但结果正确。
+
+注意：**创建**符号链接（`ln -s`）没有 RPC 化，仍走 9P，因此新链接在目录清单里
+最多滞后一个清单 TTL 才可见（默认 2s）。
+
+## 5.2.2 两个会咬人的 Windows 细节
+
+- **句柄必须带 `FILE_SHARE_DELETE`**。Go 的 `os.OpenFile` 只给 `FILE_SHARE_READ|WRITE`，
+  于是服务端还持着句柄时，别的进程对这个文件 `unlink`/`rename` 就失败：
+  实测 `git init` / `git commit` 在 `.git/HEAD.lock` 上报 “Device or resource busy”。
+  现在服务端统一用自写的 `openFileShared`（`CreateFile` + DELETE 共享位）。
+- **只读关闭不能失效缓存**。早期版本在 `close` 和 `open` 之后无条件 `invalidateStat`，
+  连只读打开都会把内容缓存和目录清单删掉，于是同一文件第二次 `open` 要走
+  `readdir+open+read+close` 四条 RPC（实测 1640µs/次）。现在只有写过的对象才失效：
+  `lstat` 0.9µs、`open+close` 4.8µs、`open+read+close` 5.1µs。
+- **兜底**：若服务端把空闲句柄回收了（崩溃/长时间未用），写回失败时会按路径重开一次再写，
+  保证数据落盘而不是丢掉。
 
 ## 5.3 一条必须记住的正确性教训
 

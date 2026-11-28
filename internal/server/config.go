@@ -59,7 +59,7 @@ func (c *Config) withDefaults() {
 		c.CacheTTL = 50 * time.Millisecond
 	}
 	if c.IdleTimeout == 0 {
-		c.IdleTimeout = 5 * time.Minute
+		c.IdleTimeout = 2 * time.Minute
 	}
 	if c.MaxUpload <= 0 {
 		c.MaxUpload = 64 << 20

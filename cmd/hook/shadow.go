@@ -22,10 +22,10 @@ import (
 var (
 	dirMu        sync.Mutex
 	dirRefreshed = make(map[string]int64, 1024)
-	// materialized 记录每个影子目录里已经建好的条目（name -> 是否目录）。
+	// materialized 记录每个影子目录里已经建好的条目（name -> 种类：0 文件 / 1 目录 / 2 链接）。
 	// 没有它，每次刷新（TTL 250ms）都要对目录里每个名字做一次 Lstat，
 	// 5000 文件的仓库里这就成了最大开销。
-	materialized = make(map[string]map[string]bool, 1024)
+	materialized = make(map[string]map[string]uint8, 1024)
 )
 
 // shadowPath 把盘内路径映射到影子目录路径。
@@ -99,27 +99,42 @@ func refreshShadowDir(drive byte, slash, root string) error {
 	known := materialized[dirKey]
 	dirMu.Unlock()
 	if known == nil {
-		known = make(map[string]bool, len(entries))
+		known = make(map[string]uint8, len(entries))
 	}
 
 	want := make(map[string]struct{}, len(entries))
-	next := make(map[string]bool, len(entries))
+	next := make(map[string]uint8, len(entries))
 	for _, e := range entries {
 		name := e.Name
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue // 防御：远端不应返回这类名字
 		}
 		isDir := proto.IsDirMode(e.Mode)
+		kind := uint8(0)
+		if isDir {
+			kind = 1
+		} else if proto.IsLinkMode(e.Mode) {
+			kind = 2
+		}
 		want[name] = struct{}{}
-		next[name] = isDir
+		next[name] = kind
 		putStatFromListing(cacheKey(drive, joinRemote(slash, name)), e.Stat())
 
-		if wasDir, ok := known[name]; ok && wasDir == isDir {
-			continue // 已经物化过且类型没变，不必再碰文件系统
+		if was, ok := known[name]; ok && was == kind {
+			continue // 已经物化过且种类没变，不必再碰文件系统
 		}
 		path := filepath.Join(root, name)
+		isLink := proto.IsLinkMode(e.Mode)
 		if isDir {
 			if err := os.MkdirAll(path, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		if isLink {
+			// 影子里的符号链接只需要让 readdir 报出 DT_LNK（find -type l、ls -F 依赖它），
+			// 目标是相对的还是绝对的都不重要——程序读文件时走的是我们拦截的 open。
+			if err := ensureShadowSymlink(path); err != nil {
 				return err
 			}
 			continue
@@ -144,6 +159,19 @@ func refreshShadowDir(drive byte, slash, root string) error {
 	materialized[dirKey] = next
 	dirMu.Unlock()
 	return nil
+}
+
+// ensureShadowSymlink 在影子树里放一个悬空符号链接（只为让 d_type 正确）。
+func ensureShadowSymlink(path string) error {
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if err := os.RemoveAll(path); err != nil {
+			return err
+		}
+	}
+	return os.Symlink(".dsh-shadow-link", path)
 }
 
 // ensurePlaceholder 创建一个 0 字节 0444 占位文件；类型冲突时先删再建。

@@ -21,7 +21,13 @@ func TimeNs(ft syscall.Filetime) int64 {
 func StatFromFileInfo(fi os.FileInfo, drive byte, slashPath string) proto.Stat {
 	name := fi.Name()
 	isDir := fi.IsDir()
+	// WSL 在 NTFS 上把 symlink 存成 reparse point（IO_REPARSE_TAG_LX_SYMLINK），
+	// Go 的 os.FileInfo 不会把它识别成 ModeSymlink（实测 lstat 报普通文件、大小 0，
+	// 于是 ls -l 少一个 'l'、realpath 会返回链接自身）。这里补上属性位判定。
 	isLink := fi.Mode()&os.ModeSymlink != 0
+	if data, ok := fi.Sys().(*syscall.Win32FileAttributeData); ok && data.FileAttributes&AttrReparse != 0 {
+		isLink = true
+	}
 	readOnly := false
 	mtime := fi.ModTime().UnixNano()
 	atime := mtime

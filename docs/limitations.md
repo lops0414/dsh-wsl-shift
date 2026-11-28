@@ -49,6 +49,12 @@ Go（默认 `CGO_ENABLED=0`）、Rust musl、部分 BusyBox 等静态二进制**
 从旧清单推断某文件不存在会让 `gcc -o out` 之后立刻 `ls out` 报 ENOENT（文件其实存在）。
 现在只信服务端明确返回的 ENOENT，清单只用于填充“存在”的条目。详见 `architecture.md` §5.3。
 
+### 1.1.4 符号链接
+
+- **读**：`lstat` 报 `S_IFLNK`、`ls -l` 显示 `-> 目标`、`find -type l` 正确、`readlink`/`realpath` 正确。
+- **打开**：链接一律直通 9P（Windows 侧打不开 WSL 的 LX reparse point），因此比普通文件慢。
+- **创建**：`ln -s` 仍然走 9P，没有 RPC 化；新链接在目录清单里最多滞后一个清单 TTL（默认 2s）。
+
 ### 1.2 `io_uring`
 
 `io_uring` 的内核提交路径不经过 libc，完全不受 hook 影响。目前常见工具链（git、rust、node）

@@ -168,7 +168,9 @@ func (s *Server) handleOpen(w http.ResponseWriter, r *http.Request) {
 	// 服务端只做定位写；Go 的 os.File 在 O_APPEND 模式下禁止 WriteAt
 	// （errWriteAtInAppendMode），会把每次写回都变成 EIO。
 
-	f, err := os.OpenFile(winPath, goFlags, os.FileMode(modeRaw&0o777))
+	// 用带 FILE_SHARE_DELETE 的打开方式：否则服务端句柄会挡住 git 等程序的
+	// unlink/rename（`.git/HEAD.lock` 上实测会报 Device or resource busy）。
+	f, err := openFileShared(winPath, goFlags, os.FileMode(modeRaw&0o777))
 	if err != nil {
 		writeErr(w, r, errnoError(err, "open"))
 		return

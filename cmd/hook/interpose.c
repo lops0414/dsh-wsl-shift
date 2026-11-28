@@ -90,6 +90,10 @@ static ssize_t (*real_lgetxattr)(const char *, const char *, void *, size_t);
 static ssize_t (*real_listxattr)(const char *, char *, size_t);
 static ssize_t (*real_llistxattr)(const char *, char *, size_t);
 static ssize_t (*real_readlink)(const char *, char *, size_t);
+static char *(*real_realpath)(const char *, char *);
+static char *(*real_realpath_chk)(const char *, char *, size_t);
+static ssize_t (*real_readlink_chk)(const char *, char *, size_t, size_t);
+static char *(*real_canonicalize_file_name)(const char *);
 static int (*real_inotify_add_watch)(int, const char *, uint32_t);
 static int (*real_inotify_rm_watch)(int, int);
 static ssize_t (*real_readlinkat)(int, const char *, char *, size_t);
@@ -128,6 +132,11 @@ static void load_symbols(void) {
 	LOAD(llistxattr);
 	LOAD(readlink);
 	LOAD(readlinkat);
+	LOAD(realpath);
+	/* 带下划线的 _chk 符号手动加载：LOAD 宏会拼出 real___realpath_chk，名字不对。 */
+	real_realpath_chk = (__typeof__(real_realpath_chk))dlsym(RTLD_NEXT, "__realpath_chk");
+	real_readlink_chk = (__typeof__(real_readlink_chk))dlsym(RTLD_NEXT, "__readlink_chk");
+	LOAD(canonicalize_file_name);
 	LOAD(inotify_add_watch);
 	LOAD(inotify_rm_watch);
 #undef LOAD
@@ -682,6 +691,111 @@ int __fxstat64(int ver, int fd, struct stat64 *buf) {
 int __fxstatat64(int ver, int dirfd, const char *path, struct stat64 *buf, int flags) {
 	(void)ver;
 	return fstatat(dirfd, path, (struct stat *)buf, flags);
+}
+
+/* ---------------- realpath / canonicalize_file_name ---------------- */
+
+/* 契约：
+ *   - 非 /mnt/<盘> 或 hook 未启用：真实调用。
+ *   - 在 /mnt/<盘>、路径存在且不是符号链接：直接返回词法规范化后的绝对路径，
+ *     零 9P 往返。glibc 的 realpath 内部会对每一层目录做 readlink（**内部调用，
+ *     不受 LD_PRELOAD 影响**），在 9P 上 500µs/次：rg 对每个文件调一次 realpath，
+ *     5000 文件就是 2.5s，这是它只有 1.9x 的主因。
+ *   - 不存在：按 POSIX 返回 NULL + ENOENT。
+ *   - 是符号链接或 stat 失败：交给真实实现，保证语义正确。
+ */
+static char *dsh_canonical(const char *path, char *resolved) {
+	char abs[PATH_MAX];
+	if (!active() || !resolve_mnt(AT_FDCWD, path, abs, sizeof(abs))) {
+		return NULL;
+	}
+	struct stat st;
+	int err = 0;
+	if (!dsh_stat(abs, 0, &st, &err) || err != 0 || S_ISLNK(st.st_mode)) {
+		return NULL; /* 未知 / 不存在 / 真链接：让真实实现处理 */
+	}
+	if (resolved) {
+		memcpy(resolved, abs, strlen(abs) + 1);
+		return resolved;
+	}
+	char *out = malloc(strlen(abs) + 1);
+	if (out) {
+		memcpy(out, abs, strlen(abs) + 1);
+	}
+	return out;
+}
+
+char *realpath(const char *path, char *resolved) {
+	char *fast = dsh_canonical(path, resolved);
+	if (fast) {
+		return fast;
+	}
+	if (real_realpath) {
+		return real_realpath(path, resolved);
+	}
+	errno = ENOSYS;
+	return NULL;
+}
+
+static int dsh_not_symlink(const char *abs); /* 前置声明：定义在后面 readlink 一节 */
+
+/* _FORTIFY_SOURCE 构建（rg、coreutils、gcc 等）实际调用的是这个符号，
+ * 它内部直接走 glibc 私有的 realpath 实现，绕开普通符号拦截。
+ * 不接这个符号，前面那个 realpath 拦截等于没写。 */
+char *__realpath_chk(const char *path, char *resolved, size_t resolvedlen) {
+	char abs[PATH_MAX];
+	if (active() && resolve_mnt(AT_FDCWD, path, abs, sizeof(abs))) {
+		struct stat st;
+		int err = 0;
+		if (dsh_stat(abs, 0, &st, &err) && err == 0 && !S_ISLNK(st.st_mode)) {
+			size_t need = strlen(abs) + 1;
+			if (resolved && need <= resolvedlen) {
+				memcpy(resolved, abs, need);
+				return resolved;
+			}
+			if (!resolved) {
+				char *out = malloc(need);
+				if (out) {
+					memcpy(out, abs, need);
+				}
+				return out;
+			}
+			/* 缓冲区太小：交给真实实现去报错。 */
+		}
+	}
+	if (real_realpath_chk) {
+		return real_realpath_chk(path, resolved, resolvedlen);
+	}
+	return realpath(path, resolved);
+}
+
+/* 同理：__readlink_chk(path, buf, len, buflen)。 */
+ssize_t __readlink_chk(const char *path, char *buf, size_t len, size_t buflen) {
+	char abs[PATH_MAX];
+	if (active() && resolve_mnt(AT_FDCWD, path, abs, sizeof(abs)) && dsh_not_symlink(abs)) {
+		errno = EINVAL;
+		return -1;
+	}
+	if (real_readlink_chk) {
+		return real_readlink_chk(path, buf, len, buflen);
+	}
+	if (real_readlink) {
+		return real_readlink(path, buf, len);
+	}
+	errno = ENOSYS;
+	return -1;
+}
+
+char *canonicalize_file_name(const char *path) {
+	char *fast = dsh_canonical(path, NULL);
+	if (fast) {
+		return fast;
+	}
+	if (real_canonicalize_file_name) {
+		return real_canonicalize_file_name(path);
+	}
+	/* 没有该符号时退回 realpath 语义。 */
+	return realpath(path, NULL);
 }
 
 /* ---------------- inotify ---------------- */

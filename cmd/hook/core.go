@@ -889,6 +889,12 @@ func openPath(p string, flags int32, mode uint32) (openResult, int32, bool) {
 		return openResult{}, int32(proto.ErrnoNoEnt), true
 	}
 
+	// 符号链接一律直通 9P：Windows 侧打不开 WSL 创建的 LX_SYMLINK reparse point，
+	// 走 RPC 会得到 EIO；9P 本身能正确解析。链接很少，慢一点无所谓。
+	if exists && proto.IsLinkMode(st.Mode) {
+		return passthroughOpen(p, flags, mode)
+	}
+
 	// 大文件直接交给真实 9P fd：保证 mmap/顺序读语义完全正确。
 	if exists && !proto.Creates(flags) && !proto.Truncates(flags) && st.Size > cfg.threshold {
 		return passthroughOpen(p, flags, mode)
@@ -904,7 +910,11 @@ func openPath(p string, flags int32, mode uint32) (openResult, int32, bool) {
 	// 只读打开 + 目录清单已带回内容：整块本地物化，零 RPC。
 	// 这是 rg/grep 这类逐文件读取工具的主要加速来源。
 	if exists && !proto.Writable(flags) && !proto.Truncates(flags) {
-		if data, ok := cachedContent(drive, slash); ok && (!proto.Creates(flags) || int64(len(data)) == st.Size) {
+		data, ok := cachedContent(drive, slash)
+		if cfg.debug {
+			logf("open content %c:%s hit=%v len=%d size=%d", drive, slash, ok, len(data), st.Size)
+		}
+		if ok && (!proto.Creates(flags) || int64(len(data)) == st.Size) {
 			fd, merr := materializeBytes(data, st.Mode, flags)
 			if merr == 0 {
 				table.add(fd, &fileObj{
@@ -964,7 +974,12 @@ func openPath(p string, flags int32, mode uint32) (openResult, int32, bool) {
 		bytes:     size,
 	}
 	table.add(fd, obj)
-	invalidateStat(drive, slash)
+	// 只在“这次打开可能改变了文件”时失效缓存。
+	// 早期版本无条件失效，连只读打开都会把内容缓存删掉，
+	// 于是同一文件第二次 open 又要走 open+read+close 三条 RPC（实测 1.6ms/次）。
+	if writable || proto.Truncates(flags) || !exists {
+		invalidateStat(drive, slash)
+	}
 	return openResult{FD: fd}, 0, true
 }
 
@@ -1108,7 +1123,9 @@ func closeFD(fd int) int32 {
 	if err := syscall.Close(fd); err != nil && errno == 0 {
 		errno = int32(errnoFromErr(err))
 	}
-	if errno == 0 {
+	// 只有写过的文件才需要失效缓存；只读关闭去失效会把内容缓存和目录清单
+	// 一起删掉，导致下一次 open 又走 readdir+open+read+close 四条 RPC。
+	if errno == 0 && obj.writable {
 		invalidateStat(obj.drive, obj.slashPath)
 	}
 	return errno
@@ -1158,6 +1175,21 @@ func flushObj(fd int, obj *fileObj, force bool) int32 {
 	if errno := rpcWrite(obj.handle, 0, data, true); errno != 0 {
 		if cfg.debug {
 			logf("flush %c:%s write back failed: errno=%d (bytes=%d)", obj.drive, obj.slashPath, errno, len(data))
+		}
+		// 句柄可能已被服务端空闲回收（客户端崩溃/长事务时会发生）。
+		// 这种情况下按路径重开一次再写，保证数据一定落到磁盘上，而不是丢掉。
+		if errno == int32(proto.ErrnoBadF) || errno == int32(proto.ErrnoNoEnt) {
+			if handle, _, _, oerrno := rpcOpen(obj.drive, obj.slashPath, proto.O_WRONLY|proto.O_CREAT|proto.O_TRUNC, obj.mode); oerrno == 0 {
+				werr := rpcWrite(handle, 0, data, false)
+				rpcClose(handle)
+				if werr == 0 {
+					obj.handle = 0
+					obj.origSize = size
+					obj.origMtim = mtim
+					return 0
+				}
+				return werr
+			}
 		}
 		return errno
 	}

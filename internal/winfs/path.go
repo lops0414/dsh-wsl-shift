@@ -140,6 +140,11 @@ func IsExecutableName(name string) bool {
 
 // ModeFromAttrs 由 Win32 属性与文件名合成 POSIX mode（用于 readdir 条目）。
 func ModeFromAttrs(attrs uint32, name string) uint32 {
+	// reparse point 一律按符号链接上报（WSL 的 symlink 就是 LX_SYMLINK reparse point）。
+	// 目录型 reparse point（junction）也归到这里，与 lstat 的语义一致。
+	if attrs&AttrReparse != 0 {
+		return proto.ModeLink | 0o777
+	}
 	if attrs&AttrDirectory != 0 {
 		return proto.ModeDir | 0o755
 	}
