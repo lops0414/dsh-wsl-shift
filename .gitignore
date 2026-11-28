@@ -24,3 +24,6 @@ state.json
 .idea/
 .DS_Store
 Thumbs.db.hook-*
+.ctest/
+.bench3/
+.bench2/

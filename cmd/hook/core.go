@@ -45,6 +45,12 @@ type config struct {
 	dirTTL     time.Duration
 	listTTL    time.Duration
 	debug      bool
+
+	// 预取：目录清单里顺带带回来的小文件内容上限。
+	contentTTL      time.Duration
+	prefetchMaxFile int64
+	prefetchBudget  int64
+	contentCap      int64
 }
 
 var (
@@ -65,6 +71,11 @@ func loadConfig() (config, error) {
 			dirTTL:     envMillis("DSH_SHIFT_DIR_TTL", dirTTLDefault),
 			listTTL:    envMillis("DSH_SHIFT_LIST_TTL", listTTLDefault),
 			debug:      os.Getenv("DSH_SHIFT_DEBUG") == "1",
+
+			contentTTL:      envMillis("DSH_SHIFT_CONTENT_TTL", 1000*time.Millisecond),
+			prefetchMaxFile: envInt64AllowZero("DSH_SHIFT_PREFETCH_MAX_FILE", 64<<10),
+			prefetchBudget:  envInt64AllowZero("DSH_SHIFT_PREFETCH_BUDGET", 8<<20),
+			contentCap:      envInt64("DSH_SHIFT_CONTENT_CAP", 64<<20),
 		}
 		if cfg.shadowRoot == "" {
 			home := os.Getenv("HOME")
@@ -93,6 +104,16 @@ func loadConfig() (config, error) {
 func envInt64(name string, def int64) int64 {
 	if raw := os.Getenv(name); raw != "" {
 		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v > 0 {
+			return v
+		}
+	}
+	return def
+}
+
+// envInt64AllowZero 允许 0（0 表示关闭该特性）。
+func envInt64AllowZero(name string, def int64) int64 {
+	if raw := os.Getenv(name); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil && v >= 0 {
 			return v
 		}
 	}
@@ -138,6 +159,11 @@ var (
 	misses    int64
 	fallbacks int64
 	rpcCalls  int64
+	rpcNs     int64 // 累计 RPC 往返耗时（含等待）
+	contentHit  int64
+	contentMiss int64
+	opCalls   int64 // 进入过 Go 的调用总数
+	opNs      int64 // 这些调用在 Go 里花的时间
 )
 
 func logf(format string, args ...any) {
@@ -151,11 +177,99 @@ func bump(p *int64) {
 	statMu.Unlock()
 }
 
+// addRPC 记录一次 RPC 的耗时。
+func addRPC(d time.Duration) {
+	statMu.Lock()
+	rpcCalls++
+	rpcNs += int64(d)
+	statMu.Unlock()
+}
+
+// rpcByOp 按操作名累计 RPC 次数与耗时，便于定位「谁在发 RPC」。
+var rpcByOp = map[string]*[2]int64{}
+
+func addRPCop(op string, d time.Duration) {
+	statMu.Lock()
+	v := rpcByOp[op]
+	if v == nil {
+		v = &[2]int64{}
+		rpcByOp[op] = v
+	}
+	v[0]++
+	v[1] += int64(d)
+	statMu.Unlock()
+}
+
+// TopRPC 返回按耗时降序的 RPC 明细（op, 次数, 毫秒）。
+func TopRPC(limit int) []struct {
+	Op    string
+	Calls int64
+	Ms    int64
+} {
+	statMu.Lock()
+	type row struct {
+		op    string
+		calls int64
+		ms    int64
+	}
+	rows := make([]row, 0, len(rpcByOp))
+	for k, v := range rpcByOp {
+		rows = append(rows, row{k, v[0], v[1] / 1_000_000})
+	}
+	statMu.Unlock()
+	for i := 0; i < len(rows); i++ {
+		for j := i + 1; j < len(rows); j++ {
+			if rows[j].ms > rows[i].ms {
+				rows[i], rows[j] = rows[j], rows[i]
+			}
+		}
+	}
+	if len(rows) > limit {
+		rows = rows[:limit]
+	}
+	out := make([]struct {
+		Op    string
+		Calls int64
+		Ms    int64
+	}, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, struct {
+			Op    string
+			Calls int64
+			Ms    int64
+		}{r.op, r.calls, r.ms})
+	}
+	return out
+}
+
+// addOp 记录一次进入 Go 的调用及其耗时（用于区分「RPC 慢」还是「cgo/锁慢」）。
+func addOp(start time.Time) {
+	d := int64(time.Since(start))
+	statMu.Lock()
+	opCalls++
+	opNs += d
+	statMu.Unlock()
+}
+
+// ContentStats 返回内容缓存命中/未命中。
+func ContentStats() (hit, miss int64) {
+	statMu.Lock()
+	defer statMu.Unlock()
+	return contentHit, contentMiss
+}
+
 // Stats 返回计数快照，供 atexit 输出。
 func Stats() (hitsN, missesN, fallbacksN, rpcN int64) {
 	statMu.Lock()
 	defer statMu.Unlock()
 	return hits, misses, fallbacks, rpcCalls
+}
+
+// Timings 返回累计耗时快照（纳秒）。
+func Timings() (rpcCallsN, rpcNanoseconds, opCallsN, opNanoseconds int64) {
+	statMu.Lock()
+	defer statMu.Unlock()
+	return rpcCalls, rpcNs, opCalls, opNs
 }
 
 // ---- HTTP RPC ----
@@ -173,7 +287,12 @@ var httpClient = &http.Client{
 
 // rpc 发起一次 KV 协议请求。
 func rpc(op string, form url.Values) (proto.KV, int32) {
-	bump(&rpcCalls)
+	started := time.Now()
+	defer func() {
+		d := time.Since(started)
+		addRPC(d)
+		addRPCop(op, d)
+	}()
 	req, err := http.NewRequest(http.MethodPost, cfg.endpoint+"/rpc/"+op, strings.NewReader(form.Encode()))
 	if err != nil {
 		return nil, proto.ErrnoInval
@@ -215,7 +334,12 @@ func rpc(op string, form url.Values) (proto.KV, int32) {
 // Accept 仍然声明 KV：/rpc/read 直接回二进制（服务端不看 Accept），
 // /rpc/readdir 则需要 KV 条目流而不是 JSON。
 func rpcRaw(op string, form url.Values) ([]byte, int32) {
-	bump(&rpcCalls)
+	started := time.Now()
+	defer func() {
+		d := time.Since(started)
+		addRPC(d)
+		addRPCop(op, d)
+	}()
 	req, err := http.NewRequest(http.MethodPost, cfg.endpoint+"/rpc/"+op, nil)
 	if err != nil {
 		return nil, proto.ErrnoInval
@@ -268,7 +392,8 @@ func truncate(b []byte, n int) string {
 
 // rpcWrite 发送二进制写请求。
 func rpcWrite(handle uint64, offset int64, data []byte, truncate bool) int32 {
-	bump(&rpcCalls)
+	started := time.Now()
+	defer func() { addRPC(time.Since(started)) }()
 	q := url.Values{}
 	q.Set("handle", strconv.FormatUint(handle, 16))
 	q.Set("offset", strconv.FormatInt(offset, 10))
@@ -393,6 +518,10 @@ func putStatFromListing(key string, st proto.Stat) {
 var (
 	primedMu sync.Mutex
 	primed   = make(map[string]int64, 256)
+	// listing 保存最近一次拉取的目录条目名集合，用于“负查找”：
+	// 父目录清单里没有这个名字时直接返回 ENOENT，不必为每个不存在的
+	// .gitignore/.git/.jj 检查各发一次 RPC（实测占 rg 的 250+ 次 RPC）。
+	listing = make(map[string]map[string]struct{}, 256)
 )
 
 // primeParentStats 拉取父目录清单，把同目录所有条目的元数据灌进缓存。
@@ -413,12 +542,41 @@ func primeParentStats(drive byte, slash string) {
 	if errno != 0 {
 		return
 	}
+	names := make(map[string]struct{}, len(entries))
 	for _, e := range entries {
 		putStatFromListing(cacheKey(drive, joinRemote(parent, e.Name)), e.Stat())
+		names[e.Name] = struct{}{}
 	}
 	primedMu.Lock()
 	primed[key] = nowNano()
+	listing[key] = names
 	primedMu.Unlock()
+}
+
+// knownMissing 判断某个路径能否由“父目录清单”直接判定为不存在。
+// 只在清单足够新（listTTL 内）时下结论，避免把别处刚创建的文件误判成 ENOENT。
+func knownMissing(drive byte, slash string) bool {
+	parent := parentSlash(slash)
+	if parent == slash {
+		return false
+	}
+	name := slash[len(parent):]
+	if len(name) > 0 && name[0] == '/' {
+		name = name[1:]
+	}
+	if name == "" {
+		return false
+	}
+	key := cacheKey(drive, parent)
+	primedMu.Lock()
+	names, ok := listing[key]
+	fetchedAt := primed[key]
+	primedMu.Unlock()
+	if !ok || cfg.listTTL <= 0 || nowNano()-fetchedAt > int64(cfg.listTTL) {
+		return false
+	}
+	_, present := names[name]
+	return !present
 }
 
 func invalidateStat(drive byte, slash string) {
@@ -432,6 +590,12 @@ func invalidateStat(drive byte, slash string) {
 	primedMu.Lock()
 	delete(primed, cacheKey(drive, parentSlash(slash)))
 	delete(primed, cacheKey(drive, slash))
+	primedMu.Unlock()
+	dropContent(drive, slash)
+	dropContent(drive, parentSlash(slash))
+	dropNegative(cacheKey(drive, slash))
+	primedMu.Lock()
+	delete(listing, cacheKey(drive, parentSlash(slash)))
 	primedMu.Unlock()
 }
 
@@ -458,9 +622,19 @@ func statRemote(drive byte, slash string) (proto.Stat, int32) {
 	if st, ok := cachedStat(key); ok {
 		return st, 0
 	}
+	if negativeHit(key) {
+		return proto.Stat{}, int32(proto.ErrnoNoEnt)
+	}
+	if knownMissing(drive, slash) {
+		putNegative(key)
+		return proto.Stat{}, int32(proto.ErrnoNoEnt)
+	}
 	form := url.Values{}
 	form.Set("drive", string(drive))
 	form.Set("path", slash)
+	if cfg.debug {
+		logf("stat-rpc %c:%s", drive, slash)
+	}
 	kv, errno := rpc("stat", form)
 	if errno != 0 {
 		if cfg.debug {
@@ -477,6 +651,41 @@ func statRemote(drive byte, slash string) (proto.Stat, int32) {
 	}
 	putStat(key, st)
 	return st, 0
+}
+
+// 负缓存：记录“这个路径确实不存在”的短 TTL 结论。
+var (
+	negMu sync.Mutex
+	neg   = make(map[string]int64, 1024)
+)
+
+func putNegative(key string) {
+	if cfg.ttl <= 0 {
+		return
+	}
+	negMu.Lock()
+	if len(neg) > 1<<16 {
+		neg = make(map[string]int64, 1024)
+	}
+	neg[key] = nowNano() + int64(cfg.ttl)
+	negMu.Unlock()
+}
+
+func negativeHit(key string) bool {
+	negMu.Lock()
+	exp, ok := neg[key]
+	if ok && exp <= nowNano() {
+		delete(neg, key)
+		ok = false
+	}
+	negMu.Unlock()
+	return ok
+}
+
+func dropNegative(key string) {
+	negMu.Lock()
+	delete(neg, key)
+	negMu.Unlock()
 }
 
 // ---- fd 表 ----
@@ -606,6 +815,36 @@ func openPath(p string, flags int32, mode uint32) (openResult, int32, bool) {
 		return passthroughOpen(p, flags, mode)
 	}
 
+	// 该目录里第一次真正读文件：异步预取整个目录的小文件内容。
+	// 这样只做元数据的工具（git status / ls / find）完全不付内容读取成本，
+	// 而逐文件读取的工具（rg / grep）在后续 99 次打开时全部本地命中。
+	if exists && !proto.Writable(flags) && !proto.Truncates(flags) {
+		prefetchDirSync(drive, parentSlash(slash))
+	}
+
+	// 只读打开 + 目录清单已带回内容：整块本地物化，零 RPC。
+	// 这是 rg/grep 这类逐文件读取工具的主要加速来源。
+	if exists && !proto.Writable(flags) && !proto.Truncates(flags) {
+		if data, ok := cachedContent(drive, slash); ok && (!proto.Creates(flags) || int64(len(data)) == st.Size) {
+			fd, merr := materializeBytes(data, st.Mode, flags)
+			if merr == 0 {
+				table.add(fd, &fileObj{
+					handle:    0, // 0 表示纯本地，close 时不需要 RPC
+					drive:     drive,
+					slashPath: slash,
+					writable:  false,
+					origSize:  int64(len(data)),
+					origMtim:  memfdMtime(fd),
+					mode:      st.Mode,
+					ino:       st.Ino,
+					mtime:     st.MtimeNs,
+					bytes:     int64(len(data)),
+				})
+				return openResult{FD: fd}, 0, true
+			}
+		}
+	}
+
 	handle, size, rmode, rerrno := rpcOpen(drive, slash, flags, mode)
 	if rerrno != 0 {
 		if isTransport(rerrno) {
@@ -687,6 +926,30 @@ func rpcClose(handle uint64) {
 	_, _ = rpc("close", form)
 }
 
+// materializeBytes 用已知内容创建一个 memfd（不走 RPC）。
+func materializeBytes(data []byte, mode uint32, flags int32) (int, int32) {
+	fd, err := memfdCreate("dsh-wsl-shift")
+	if err != nil {
+		return -1, int32(errnoFromErr(err))
+	}
+	size := int64(len(data))
+	if err := syscall.Ftruncate(fd, size); err != nil {
+		_ = syscall.Close(fd)
+		return -1, int32(errnoFromErr(err))
+	}
+	if size > 0 {
+		if _, err := syscall.Pwrite(fd, data, 0); err != nil {
+			_ = syscall.Close(fd)
+			return -1, int32(errnoFromErr(err))
+		}
+	}
+	_ = syscall.Fchmod(fd, mode&0o777)
+	if proto.CloseOnExec(flags) {
+		syscall.CloseOnExec(fd)
+	}
+	return fd, 0
+}
+
 // materialize 创建 memfd 并把远端内容整块拉进来（保证 mmap 读到正确数据）。
 func materialize(handle uint64, size int64, mode uint32, flags int32) (int, int32) {
 	fd, err := memfdCreate("dsh-wsl-shift")
@@ -759,7 +1022,9 @@ func closeFD(fd int) int32 {
 	var errno int32
 	if obj.refs <= 0 {
 		errno = flushObj(fd, obj, false)
-		rpcClose(obj.handle)
+		if obj.handle != 0 {
+			rpcClose(obj.handle)
+		}
 	}
 	if err := syscall.Close(fd); err != nil && errno == 0 {
 		errno = int32(errnoFromErr(err))

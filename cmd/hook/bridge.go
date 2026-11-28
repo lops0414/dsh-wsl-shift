@@ -35,6 +35,7 @@ import "C"
 import (
 	"os"
 	"sync"
+	"time"
 	"syscall"
 	"unsafe"
 
@@ -91,6 +92,9 @@ func dsh_shadow_root(buf *C.char, n C.size_t) C.int {
 
 //export dsh_open
 func dsh_open(path *C.char, flags C.int, mode C.uint32_t, outFD *C.int, outIsDir *C.int, outShadow *C.char, shadowLen C.size_t, outErr *C.int) C.int {
+	opStart := time.Now()
+	defer func() { addOp(opStart) }()
+
 	initState()
 	if !enabled {
 		return 0
@@ -140,6 +144,9 @@ func dsh_dup(oldfd C.int, newfd C.int) C.int {
 
 //export dsh_fstat
 func dsh_fstat(fd C.int, out *C.struct_stat, outErr *C.int) C.int {
+	opStart := time.Now()
+	defer func() { addOp(opStart) }()
+
 	initState()
 	if !enabled {
 		return 0
@@ -155,6 +162,9 @@ func dsh_fstat(fd C.int, out *C.struct_stat, outErr *C.int) C.int {
 
 //export dsh_stat
 func dsh_stat(path *C.char, follow C.int, out *C.struct_stat, outErr *C.int) C.int {
+	opStart := time.Now()
+	defer func() { addOp(opStart) }()
+
 	initState()
 	if !enabled {
 		return 0
@@ -180,6 +190,9 @@ func dsh_stat(path *C.char, follow C.int, out *C.struct_stat, outErr *C.int) C.i
 
 //export dsh_statx
 func dsh_statx(path *C.char, follow C.int, out *C.struct_statx, outErr *C.int) C.int {
+	opStart := time.Now()
+	defer func() { addOp(opStart) }()
+
 	initState()
 	if !enabled {
 		return 0
@@ -218,6 +231,9 @@ func dsh_access(path *C.char, mode C.int, outErr *C.int) C.int {
 
 //export dsh_opendir
 func dsh_opendir(path *C.char, outShadow *C.char, shadowLen C.size_t, outErr *C.int) C.int {
+	opStart := time.Now()
+	defer func() { addOp(opStart) }()
+
 	initState()
 	if !enabled {
 		return 0
@@ -324,9 +340,23 @@ func dsh_stats(buf *C.char, n C.size_t) C.int {
 		return 0
 	}
 	h, m, f, r := Stats()
-	line := "hits=" + itoa64(h) + " misses=" + itoa64(m) + " fallbacks=" + itoa64(f) + " rpc=" + itoa64(r)
+	_, rns, oc, ons := Timings()
+	ch, cm := ContentStats()
+	line := "hits=" + itoa64(h) + " misses=" + itoa64(m) + " fallbacks=" + itoa64(f) + " rpc=" + itoa64(r) +
+		" rpc_ms=" + ftoaMs(rns) + " op=" + itoa64(oc) + " op_ms=" + ftoaMs(ons) +
+		" chit=" + itoa64(ch) + " cmiss=" + itoa64(cm)
+	for _, row := range TopRPC(5) {
+		line += " | " + row.Op + "=" + itoa64(row.Calls) + "/" + itoa64(row.Ms) + "ms"
+	}
 	copyCString(buf, n, line)
 	return 1
+}
+
+// ftoaMs 把纳秒转成毫秒（保留一位小数），不引入 fmt 依赖以外的分配。
+func ftoaMs(ns int64) string {
+	whole := ns / 1_000_000
+	frac := (ns % 1_000_000) / 100_000
+	return itoa64(whole) + "." + itoa64(frac)
 }
 
 func itoa64(v int64) string {

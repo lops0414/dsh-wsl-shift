@@ -16,6 +16,21 @@ Go（默认 `CGO_ENABLED=0`）、Rust musl、部分 BusyBox 等静态二进制**
 典型受害者：`go build` / `go test`（Go 工具链）、`docker`、`kubectl`、`terraform`、
 `rustup`/cargo 的部分 musl 产物。它们仍然正确工作，只是不享受元数据加速。
 
+### 1.1.1 走裸 syscall 的“动态”程序（阶段二实测的主要缺口）
+
+不是所有动态链接程序都会调用 libc 包装函数。以下两类实测**不会被 `LD_PRELOAD` 接管**：
+
+| 程序 | 现象（5000 文件仓库） | 原因 |
+|---|---|---|
+| `rg`（ripgrep 15.1） | 1.5x（`grep -rl` 同数据 43x） | 其 walker 的大量路径直接发 syscall；`--stats` 显示 1.43s 总时长里只有 0.018s 在搜索，其余在自身的多线程遍历框架 |
+| `ls`（uutils coreutils 0.8） | ~1.0x（GNU `ls` 同数据 94.6x） | `listxattr` 走裸 syscall，`ls -l` 每文件两次 9P xattr 查询 |
+
+判断方法：`DSH_SHIFT_STATS=1 <命令>`。如果 `hits+chit` 远小于程序的文件操作数，
+说明它绕开了拦截层。**拦截不到的调用一律仍然正确**，只是回到 9P 速度。
+
+规避建议：需要极限性能时用 GNU 对应实现（本机已装 `gnu-coreutils`：`gnuls`/`gnustat`；
+`grep`/`find`/`du` 本身就是 GNU 版），或接受现状——10~90x 的收益已经覆盖日常主力命令。
+
 ### 1.2 `io_uring`
 
 `io_uring` 的内核提交路径不经过 libc，完全不受 hook 影响。目前常见工具链（git、rust、node）

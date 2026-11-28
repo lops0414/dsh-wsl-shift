@@ -140,15 +140,16 @@ close                               → 脏区合并 → 1 RPC write → 1 RPC c
 | `open` `open64` `openat` `openat64` `creat` | P1 | 目录 → 影子目录真实 fd；普通文件 → RPC open + memfd（≤4MB）或直通 fd；`O_CREAT/O_TRUNC/O_APPEND/O_EXCL` 在服务端生效后本地重建语义 | `O_CLOEXEC` 透传；`O_TMPFILE`/`O_PATH` 直通 |
 | `read` `pread` `write` `pwrite` `readv` `writev` `lseek` `mmap` | **不 hook** | memfd 已整块物化，真实 libc 直接读写/映射即可 | 这是“小文件全量物化”带来的最大简化：读路径零拦截 |
 | `close` | P1 | 可写且内容/大小变化时整块回写 + `close` RPC；关闭 memfd | 引用计数处理 `dup` |
-| `stat` `stat64` `lstat` `lstat64` `fstatat` `fstatat64` `newfstatat` `__xstat*` `statx` | P1 | 本进程 stat 缓存（目录清单派生，TTL 10s）→ 未命中先拉父目录清单 → 再退到单条 RPC | LFS 别名暂不拦截（实测拖慢 git，见 benchmark） |
+| `stat` `stat64` `lstat` `lstat64` `fstatat` `fstatat64` `newfstatat` `__xstat*` `__lxstat*` `__fxstat*` `__fxstatat*` `statx` | P1/P2 | 本进程 stat 缓存（目录清单派生，TTL 10s）→ 负缓存/父目录清单判不存在 → 再退到单条 RPC | 阶段二恢复 LFS 符号拦截：git 只认 `lstat64/stat64`，不接管就完全看不见（见 benchmark 阶段一/二对比） |
 | `fstat` `fstat64` | P1 | 表内 fd → 远端元数据；否则真实函数 | 保证 `stat(path)` 与 `fstat(fd)` 一致 |
 | `access` `faccessat` `faccessat2` | P1 | RPC stat 后判 R/W/X；只读属性 → `W_OK` 返回 EACCES | |
-| `opendir` | P1 | 刷新影子目录（TTL）→ 真实 `opendir(shadow)` | **不 hook `readdir/closedir/getdents`** |
+| `opendir` | P1/P2 | 刷新影子目录（TTL，阶段二起增量物化：只处理新增/变类型的条目）→ 真实 `opendir(shadow)` | **不 hook `readdir/closedir/getdents`** |
 | `dup` `dup2` `dup3` `fcntl(F_DUPFD*)` | P1 | 复制 fd 登记、引用计数 | 否则 dup 后关闭会丢回写 |
 | `truncate` `truncate64` | P1 | RPC + 缓存失效 | 打开态截断由 memfd + close 回写覆盖 |
 | `fsync` `fdatasync` | P1 | 强制回写 + `fsync` RPC | 失败返 EIO |
 | `mkdir` `mkdirat` `rmdir` `unlink` `unlinkat` `rename` `renameat` `renameat2` | P1 | RPC + 缓存失效 + 影子同步 | `renameat2` 非 0 标志回落 |
 | `getxattr` `lgetxattr` `listxattr` `llistxattr` | P1 | 直接返回 ENOTSUP | Windows 盘无有意义的 POSIX xattr；9P 上每次约 1.4ms，是最贵的元数据调用之一 |
+| `readlink` `readlinkat` | P2 | stat 缓存表明不是符号链接 → 立即 `EINVAL`；真链接交真实调用 | GNU `ls -l` 每文件问两次，rg 实测每文件两次；9P 上每次 ~1.7ms |
 | `chdir` `fchdir` `getcwd` | 不 hook | 真实 `/mnt` 路径，`pwd` 真实 | 相对路径靠 `getcwd` + `/proc/self/fd` 还原 |
 | `realpath` | P2 | 词法规范化 + 存在性校验 | 不解析宿主软链 |
 | `chmod` `chown` `utimensat` `link` `symlink` `statfs` | P3 | 透传 9P | |
@@ -170,6 +171,27 @@ close                               → 脏区合并 → 1 RPC write → 1 RPC c
 “未处理”并调用真实 libc。只有服务端明确返回的业务 errno 才抛给程序。
 **统一安全网**：任何分发失败（连接失败、2 s 超时、5xx、协议错、内部错误）→ 计 `fallback`
 并调用真实函数。宁可慢，不可错。
+
+## 5.1 阶段二缓存层次（按命中顺序）
+
+```
+open/stat 调用
+   │
+   ├─ ① 进程内 stat 缓存（目录清单派生，TTL 10s / 单条 250ms）
+   │     └─ 命中：纯内存，零 RPC
+   ├─ ② 负缓存 + 父目录清单「不存在判定」
+   │     └─ 命中：直接 ENOENT（rg 每目录探测 .gitignore/.ignore/.jj 全靠这条）
+   ├─ ③ 目录内容缓存（listwithdata 带回的小文件内容，TTL 10s，上限 64MB）
+   │     └─ 只读打开：memfd 本地物化，零 RPC（rg/grep 的主路径）
+   └─ ④ 单条 RPC（stat/open/read/close）
+```
+
+预取策略：**只在某目录里第一次真正只读打开文件时**，同步拉一次该目录的小文件内容
+（`maxfile` 默认 64KB，`budget` 默认 8MB/目录）。纯元数据工具（`git status`/`ls`/`find`）
+从不触发预取，因此不为此付出任何代价。
+
+服务端另有一层内容缓存（按 `size+mtime` 校验，TTL 10s）：重复 grep 同一批文件时，
+RPC 仍会发出，但不再触碰 NTFS，实测把 `listwithdata` 从 8 ms/目录降到 1 ms/目录。
 
 ## 6. fd 映射状态机
 
@@ -241,11 +263,24 @@ hook(ls/git/find)        libdshhook.so(Go 核心)        shadow tree          Se
 | GET | `/health` | — | 版本、uptime、drives、缓存命中率、句柄数 |
 | POST | `/rpc/stat` | `drive,path` | `mode,size,mtime_ns,atime_ns,ctime_ns,ino,is_dir,is_link` |
 | POST | `/rpc/readdir` | `drive,path` | `name_len\tmode\tsize\tmtime\tino\tname` 流 |
+| POST | `/rpc/listwithdata`（P2） | `drive,path,maxfile,budget` | 二进制帧：清单 + 小文件内容（一次 RPC 覆盖整目录） |
 | POST | `/rpc/open` | `drive,path,flags` | `handle_id,size,mode,is_dir` |
 | POST | `/rpc/read` | `handle_id,offset,length` | `application/octet-stream` |
 | POST | `/rpc/write` | `handle_id,offset` + 原始 body | `written=N` |
 | POST | `/rpc/close` `/truncate` `/mkdir` `/rmdir` `/unlink` `/rename` | 同上 | `ok=1` |
 | GET | `/rpc/watch`（P3） | `drive,path` | SSE：`op,path,is_dir` |
+
+`/rpc/listwithdata` 的帧格式（小端）：
+
+```
+u32 count
+repeat count 次：
+  u32 nameLen, u32 mode, i64 size, i64 mtimeNs, u64 ino, u32 dataLen
+  name[dataLen?]  →  name bytes + data bytes
+```
+
+`dataLen == 0` 表示该条目只有元数据（目录、过大、超过 budget、读失败）。
+服务端对内容做 (size, mtime) 校验的 TTL 缓存，重复 grep 时不再碰 NTFS。
 
 请求头统一带 `X-DSH-Token`；每个请求记 `req id`、盘符、路径、耗时到 slog。
 

@@ -32,6 +32,10 @@ type Config struct {
 	Logger *slog.Logger
 	// MaxUpload 是单次 write 请求体的上限。
 	MaxUpload int64
+	// ContentTTL 是服务端小文件内容缓存的 TTL（0 表示关闭）。
+	ContentTTL time.Duration
+	// ContentCacheBytes 是内容缓存的总字节上限。
+	ContentCacheBytes int64
 }
 
 // State 是回写到 StateFile 的内容，插件据此拿到端口与令牌。
@@ -59,6 +63,12 @@ func (c *Config) withDefaults() {
 	}
 	if c.MaxUpload <= 0 {
 		c.MaxUpload = 64 << 20
+	}
+	if c.ContentTTL == 0 {
+		c.ContentTTL = 10 * time.Second
+	}
+	if c.ContentCacheBytes <= 0 {
+		c.ContentCacheBytes = 128 << 20
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()

@@ -89,6 +89,8 @@ static ssize_t (*real_getxattr)(const char *, const char *, void *, size_t);
 static ssize_t (*real_lgetxattr)(const char *, const char *, void *, size_t);
 static ssize_t (*real_listxattr)(const char *, char *, size_t);
 static ssize_t (*real_llistxattr)(const char *, char *, size_t);
+static ssize_t (*real_readlink)(const char *, char *, size_t);
+static ssize_t (*real_readlinkat)(int, const char *, char *, size_t);
 
 static void load_symbols(void) {
 #define LOAD(name) real_##name = (__typeof__(real_##name))dlsym(RTLD_NEXT, #name)
@@ -122,6 +124,8 @@ static void load_symbols(void) {
 	LOAD(lgetxattr);
 	LOAD(listxattr);
 	LOAD(llistxattr);
+	LOAD(readlink);
+	LOAD(readlinkat);
 #undef LOAD
 }
 
@@ -646,6 +650,75 @@ int __fxstat(int ver, int fd, struct stat *buf) { (void)ver; return fstat(fd, bu
 int __fxstatat(int ver, int dirfd, const char *path, struct stat *buf, int flags) {
 	(void)ver;
 	return fstatat(dirfd, path, buf, flags);
+}
+
+/* LFS 变体：x86_64 上 struct stat64 与 struct stat 布局一致，直接转发。
+ *
+ * 带 _FILE_OFFSET_BITS=64 编译的程序（git、coreutils 等）引用的就是这些符号；
+ * 漏掉它们会让拦截层对最常见的元数据调用“看不见”（实测 git status 完全不加速）。
+ */
+int stat64(const char *path, struct stat64 *buf) { return stat(path, (struct stat *)buf); }
+int lstat64(const char *path, struct stat64 *buf) { return lstat(path, (struct stat *)buf); }
+int fstat64(int fd, struct stat64 *buf) { return fstat(fd, (struct stat *)buf); }
+int fstatat64(int dirfd, const char *path, struct stat64 *buf, int flags) {
+	return fstatat(dirfd, path, (struct stat *)buf, flags);
+}
+int __xstat64(int ver, const char *path, struct stat64 *buf) {
+	(void)ver;
+	return stat(path, (struct stat *)buf);
+}
+int __lxstat64(int ver, const char *path, struct stat64 *buf) {
+	(void)ver;
+	return lstat(path, (struct stat *)buf);
+}
+int __fxstat64(int ver, int fd, struct stat64 *buf) {
+	(void)ver;
+	return fstat(fd, (struct stat *)buf);
+}
+int __fxstatat64(int ver, int dirfd, const char *path, struct stat64 *buf, int flags) {
+	(void)ver;
+	return fstatat(dirfd, path, (struct stat *)buf, flags);
+}
+
+/* ---------------- readlink / readlinkat ---------------- */
+
+/* 契约：
+ *   - 非 /mnt/<盘> 路径、或 hook 未启用：直接真实调用。
+ *   - 位于 /mnt/<盘> 且 stat 缓存表明「不是符号链接」：立即返回 EINVAL，
+ *     不产生任何 9P 往返。实测 rg 这类工具对每个文件会问两次 readlink，
+ *     9P 上每次约 1.7ms，5000 文件就是 17s 的潜在开销（也是它最大的单项成本）。
+ *   - 确实是符号链接：交给真实调用（9P），保证语义正确。
+ *   - 任何异常（err != 0、未命中）：失败开放，走真实调用。
+ */
+static int dsh_not_symlink(const char *abs) {
+	struct stat st;
+	int err = 0;
+	if (!dsh_stat(abs, 0, &st, &err)) {
+		return 0; /* 未知：不要下结论 */
+	}
+	if (err) {
+		/* 不存在等价于不可能读到链接目标 */
+		return err == ENOENT;
+	}
+	return !S_ISLNK(st.st_mode);
+}
+
+ssize_t readlink(const char *path, char *buf, size_t sz) {
+	char abs[PATH_MAX];
+	if (active() && resolve_mnt(AT_FDCWD, path, abs, sizeof(abs)) && dsh_not_symlink(abs)) {
+		errno = EINVAL;
+		return -1;
+	}
+	return real_readlink ? real_readlink(path, buf, sz) : (errno = ENOSYS, (ssize_t)-1);
+}
+
+ssize_t readlinkat(int dirfd, const char *path, char *buf, size_t sz) {
+	char abs[PATH_MAX];
+	if (active() && resolve_mnt(dirfd, path, abs, sizeof(abs)) && dsh_not_symlink(abs)) {
+		errno = EINVAL;
+		return -1;
+	}
+	return real_readlinkat ? real_readlinkat(dirfd, path, buf, sz) : (errno = ENOSYS, (ssize_t)-1);
 }
 
 /* ---------------- access ---------------- */

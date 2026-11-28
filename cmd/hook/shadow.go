@@ -22,6 +22,10 @@ import (
 var (
 	dirMu        sync.Mutex
 	dirRefreshed = make(map[string]int64, 1024)
+	// materialized 记录每个影子目录里已经建好的条目（name -> 是否目录）。
+	// 没有它，每次刷新（TTL 250ms）都要对目录里每个名字做一次 Lstat，
+	// 5000 文件的仓库里这就成了最大开销。
+	materialized = make(map[string]map[string]bool, 1024)
 )
 
 // shadowPath 把盘内路径映射到影子目录路径。
@@ -78,20 +82,37 @@ func readdirRemote(drive byte, slash string) ([]proto.DirEntry, int32) {
 // 同时把每个条目的元数据灌进本进程的 stat 缓存：紧随其后的 N 次 fstatat/statx
 // 就能全部命中本地缓存，这是 ls -l / find / git status 数量级提升的关键。
 func refreshShadowDir(drive byte, slash, root string) error {
+	// 只拿清单：内容预取由「该目录第一次读文件」异步触发，
+	// 避免 git status / ls / find 这类纯元数据工具白读 5000 个文件。
 	entries, errno := readdirRemote(drive, slash)
 	if errno != 0 {
 		return errnoError(errno)
 	}
+	dirKey := cacheKey(drive, slash)
+	dirMu.Lock()
+	known := materialized[dirKey]
+	dirMu.Unlock()
+	if known == nil {
+		known = make(map[string]bool, len(entries))
+	}
+
 	want := make(map[string]struct{}, len(entries))
+	next := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		name := e.Name
 		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 			continue // 防御：远端不应返回这类名字
 		}
+		isDir := proto.IsDirMode(e.Mode)
 		want[name] = struct{}{}
+		next[name] = isDir
 		putStatFromListing(cacheKey(drive, joinRemote(slash, name)), e.Stat())
+
+		if wasDir, ok := known[name]; ok && wasDir == isDir {
+			continue // 已经物化过且类型没变，不必再碰文件系统
+		}
 		path := filepath.Join(root, name)
-		if proto.IsDirMode(e.Mode) {
+		if isDir {
 			if err := os.MkdirAll(path, 0o755); err != nil {
 				return err
 			}
@@ -101,14 +122,21 @@ func refreshShadowDir(drive byte, slash, root string) error {
 			return err
 		}
 	}
-	// 删除远端已不存在的影子条目（本地缓存，删除失败可忽略）。
-	if existing, err := os.ReadDir(root); err == nil {
-		for _, de := range existing {
-			if _, ok := want[de.Name()]; !ok {
-				_ = os.RemoveAll(filepath.Join(root, de.Name()))
+	// 只处理「远端已删除」的条目；用差分判断，避免每次都 ReadDir 整个目录。
+	if len(known) > len(want) {
+		if existing, err := os.ReadDir(root); err == nil {
+			for _, de := range existing {
+				if _, ok := want[de.Name()]; !ok {
+					_ = os.RemoveAll(filepath.Join(root, de.Name()))
+					delete(next, de.Name())
+				}
 			}
 		}
 	}
+
+	dirMu.Lock()
+	materialized[dirKey] = next
+	dirMu.Unlock()
 	return nil
 }
 
@@ -156,8 +184,10 @@ func shadowRename(drive byte, fromSlash, toSlash string) {
 }
 
 func invalidateDirTTL(drive byte, slash string) {
+	key := cacheKey(drive, slash)
 	dirMu.Lock()
-	delete(dirRefreshed, cacheKey(drive, slash))
+	delete(dirRefreshed, key)
+	delete(materialized, key)
 	dirMu.Unlock()
 }
 

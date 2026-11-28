@@ -32,6 +32,7 @@ type Server struct {
 	cfg     Config
 	log     *slog.Logger
 	meta    *cache.Store
+	content *contentCache
 	handles *handleTable
 	mux     *http.ServeMux
 	started time.Time
@@ -63,6 +64,7 @@ func New(cfg Config) (*Server, error) {
 		cfg:     cfg,
 		log:     cfg.Logger,
 		meta:    cache.New(cfg.CacheTTL),
+		content: newContentCache(cfg.ContentTTL, cfg.ContentCacheBytes),
 		handles: newHandleTable(),
 		mux:     http.NewServeMux(),
 		started: time.Now(),
@@ -146,6 +148,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("POST /rpc/stat", s.handleStat)
 	s.mux.HandleFunc("POST /rpc/readdir", s.handleReaddir)
+	s.mux.HandleFunc("POST /rpc/listwithdata", s.handleListWithData)
 	s.mux.HandleFunc("POST /rpc/open", s.handleOpen)
 	s.mux.HandleFunc("POST /rpc/read", s.handleRead)
 	s.mux.HandleFunc("POST /rpc/write", s.handleWrite)

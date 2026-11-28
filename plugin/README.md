@@ -33,6 +33,20 @@ WSL2
 
 关键设计取舍写在仓库的 `docs/architecture.md`，已知限制在 `docs/limitations.md`。
 
+### 实测加速（5000 文件仓库，`scripts/bench.sh`）
+
+| 操作 | 直连 9P | 本插件 | 加速比 |
+|---|---|---|---|
+| `ls -lR`（GNU） | 5863 ms | 62 ms | **94.6x** |
+| `grep -rl` | 6222 ms | 145 ms | **42.9x** |
+| `find -printf` | 2653 ms | 70 ms | **37.9x** |
+| `du -s` | 2682 ms | 86 ms | **31.2x** |
+| `git status` | 1670 ms | 169 ms | **9.9x** |
+| `rg -l` | 2297 ms | 1542 ms | 1.5x |
+
+`rg` 和 uutils 版 `ls` 有大量路径直接发裸 syscall，`LD_PRELOAD` 接管不到（详见
+`docs/limitations.md` 1.1.1）；`ls` 换成 GNU 版 `gnuls` 即可拿到 94.6x。
+
 ## 二、安装
 
 1. 构建产物（需要本机 Go，以及 WSL 里的 gcc；脚本会自动把 Go 装进 WSL 用户目录）：
