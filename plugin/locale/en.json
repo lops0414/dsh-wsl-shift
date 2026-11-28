@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "WSL toolchain shift",
+    "description": "Runs shell commands inside WSL and routes /mnt file calls through a local Go server, bypassing the slow 9P path."
+  }
+}

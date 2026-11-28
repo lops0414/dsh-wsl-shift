@@ -29,7 +29,10 @@ const ContentKV = "application/x-dsh-kv"
 const HeaderToken = "X-DSH-Token"
 
 // Errno 采用 Linux 侧数值，Hook 直接把它写入 errno。
-type Errno int32
+//
+// 这里用类型别名而不是独立类型：WSL 侧 hook 的返回值到处是 int32（C 的 errno），
+// 别名可以省掉大量显式转换，同时保留可读的常量名。
+type Errno = int32
 
 // Linux errno 子集（与 WSL 侧一致）。
 const (
@@ -57,6 +60,9 @@ const (
 	ErrnoTimeout     Errno = 110
 	ErrnoConnRefused Errno = 111
 	ErrnoStale       Errno = 116
+	// ErrnoTransport 是 hook 内部哨兵：表示“连不上 Server / 协议出错”，
+	// 与业务 errno 区分开，调用方必须回落真实 libc 而不是把错误抛给程序。
+	ErrnoTransport Errno = 1000
 )
 
 // Error 是服务端返回的业务错误。

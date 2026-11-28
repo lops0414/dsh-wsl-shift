@@ -1,0 +1,8 @@
+# dsh-wsl-shift bundle patch
+#
+# 只插入一个管理器插件，不替换宿主 ctx.shell、不 disable 任何 shipped 行。
+# 管理器在「每个 Agent 自己的 ctx」上注册 bash 工具并隐藏 pwsh，
+# 因此不会与宿主 sessionController 的启动时序冲突，也不会影响未启用 WSL 的会话。
+- insert:
+    - id: wsl-shift-manager
+      name: dsh-wsl-shift

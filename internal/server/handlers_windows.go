@@ -144,7 +144,9 @@ func (s *Server) handleOpen(w http.ResponseWriter, r *http.Request) {
 	goFlags := 0
 	switch flags & proto.O_ACCMODE {
 	case proto.O_WRONLY:
-		goFlags = os.O_WRONLY
+		// 客户端需要先读回旧内容再本地追加/截断，因此服务端句柄统一按读写打开。
+		// 这是内部句柄，不会把额外权限暴露给 WSL（WSL 侧仍然只拿到 memfd）。
+		goFlags = os.O_RDWR
 	case proto.O_RDWR:
 		goFlags = os.O_RDWR
 	default:

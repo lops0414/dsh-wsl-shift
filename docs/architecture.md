@@ -131,34 +131,43 @@ close                               → 脏区合并 → 1 RPC write → 1 RPC c
 写类操作（.git/index.lock、objects）→ memfd 缓冲 → close 回写
 ```
 
-## 5. Hook 覆盖矩阵
+## 5. Hook 覆盖矩阵（与实现一致）
 
 阶段：P1=MVP，P2=性能，P3=健壮性。
 
 | libc 函数 | 阶段 | 命中 `/mnt/<L>/*` 时的行为 | 备注 |
 |---|---|---|---|
-| `open`, `open64`, `openat`, `openat64`, `creat` | P1 | 目录→shadow 目录 fd；普通文件→memfd（≤阈值）或直通 fd；`O_CREAT/O_TRUNC/O_APPEND/O_EXCL` 本地实现后回写 | `O_CLOEXEC` 透传到 memfd |
-| `read`, `pread`, `pread64`, `readv` | P1 | memfd 本地读；直通 fd 调真实函数 | 物化后不再回源 |
-| `write`, `pwrite`, `pwrite64`, `writev` | P1 | 写 memfd 记脏；`fsync`/`close` 批量回写（≤4 MB/次） | 合并相邻脏区 |
-| `close` | P1 | 刷脏 → `close` RPC → 关 memfd | 失败写 stderr 一次并计数 |
-| `stat`, `stat64`, `lstat`, `lstat64`, `fstatat`, `fstatat64`, `newfstatat`, `__xstat`, `__lxstat`, `__fxstatat`, `statx` | P1 | stat 缓存（自身 + 父目录清单派生）→ miss 走 RPC | `statx` 填 mask |
-| `fstat`, `fstat64` | P1 | 表内 fd → 远端元数据；否则真实函数 | 保证 `stat(path)` 与 `fstat(fd)` 一致 |
-| `access`, `faccessat`, `faccessat2` | P1 | RPC stat 后判 R/W/X；只读属性 → `W_OK` 返 EACCES | |
-| `opendir` | P1 | 刷新影子（TTL）→ 真实 `opendir(shadow)` | **不 hook `readdir/closedir/seekdir/getdents`** |
-| `dup`, `dup2`, `dup3`, `fcntl(F_DUPFD*)` | P1 | 复制 fd 表条目 | 否则 dup 后读写绕过映射 |
-| `ftruncate`, `ftruncate64`, `truncate`, `truncate64` | P1 | memfd 截断 + 记脏 → 回写时 `truncate` RPC | |
-| `fsync`, `fdatasync` | P1 | 刷脏 + `fsync` RPC | 失败返 EIO |
-| `mkdir`, `mkdirat`, `rmdir`, `unlink`, `unlinkat` | P1 | RPC + 缓存失效 + 影子同步 | |
-| `rename`, `renameat`, `renameat2` | P1 | RPC + 两侧缓存/影子同步 | `RENAME_NOREPLACE` 映射 Windows 语义 |
-| `chdir`, `fchdir`, `getcwd` | 不 hook | 真实 `/mnt` 路径，`pwd` 真实 | 相对路径靠 `getcwd` + `/proc/self/fd` 还原 |
-| `lseek` | 不 hook | memfd 自身语义正确 | |
-| `mmap` | 不 hook | 小文件已全量物化 → 正确；大文件直通 → 9P 但正确 | 正确性优先 |
-| `realpath` | P2 | 词法规范化 + RPC 存在性校验 | 不解析宿主软链 |
-| `chmod`, `chown`, `utimensat`, `link`, `symlink`, `statfs` | P3 | 透传 9P（慢但正确）；`chmod` 可空返回 0 | |
-| `inotify_add_watch`, `inotify_rm_watch` | P3 | 远端 watch + 真实 watch 影子路径 | 需 `wslagent` |
-| `openat2` | 不覆盖 | 透传 9P | 用量极低，不猜 `RESOLVE_*` |
-| `io_uring`、直接 `syscall()`、静态链接（Go/musl）、容器、setuid | 不可能覆盖 | 仍走真实 `/mnt`（正确，性能同今天） | 见 `docs/limitations.md` |
+| `open` `open64` `openat` `openat64` `creat` | P1 | 目录 → 影子目录真实 fd；普通文件 → RPC open + memfd（≤4MB）或直通 fd；`O_CREAT/O_TRUNC/O_APPEND/O_EXCL` 在服务端生效后本地重建语义 | `O_CLOEXEC` 透传；`O_TMPFILE`/`O_PATH` 直通 |
+| `read` `pread` `write` `pwrite` `readv` `writev` `lseek` `mmap` | **不 hook** | memfd 已整块物化，真实 libc 直接读写/映射即可 | 这是“小文件全量物化”带来的最大简化：读路径零拦截 |
+| `close` | P1 | 可写且内容/大小变化时整块回写 + `close` RPC；关闭 memfd | 引用计数处理 `dup` |
+| `stat` `stat64` `lstat` `lstat64` `fstatat` `fstatat64` `newfstatat` `__xstat*` `statx` | P1 | 本进程 stat 缓存（目录清单派生，TTL 10s）→ 未命中先拉父目录清单 → 再退到单条 RPC | LFS 别名暂不拦截（实测拖慢 git，见 benchmark） |
+| `fstat` `fstat64` | P1 | 表内 fd → 远端元数据；否则真实函数 | 保证 `stat(path)` 与 `fstat(fd)` 一致 |
+| `access` `faccessat` `faccessat2` | P1 | RPC stat 后判 R/W/X；只读属性 → `W_OK` 返回 EACCES | |
+| `opendir` | P1 | 刷新影子目录（TTL）→ 真实 `opendir(shadow)` | **不 hook `readdir/closedir/getdents`** |
+| `dup` `dup2` `dup3` `fcntl(F_DUPFD*)` | P1 | 复制 fd 登记、引用计数 | 否则 dup 后关闭会丢回写 |
+| `truncate` `truncate64` | P1 | RPC + 缓存失效 | 打开态截断由 memfd + close 回写覆盖 |
+| `fsync` `fdatasync` | P1 | 强制回写 + `fsync` RPC | 失败返 EIO |
+| `mkdir` `mkdirat` `rmdir` `unlink` `unlinkat` `rename` `renameat` `renameat2` | P1 | RPC + 缓存失效 + 影子同步 | `renameat2` 非 0 标志回落 |
+| `getxattr` `lgetxattr` `listxattr` `llistxattr` | P1 | 直接返回 ENOTSUP | Windows 盘无有意义的 POSIX xattr；9P 上每次约 1.4ms，是最贵的元数据调用之一 |
+| `chdir` `fchdir` `getcwd` | 不 hook | 真实 `/mnt` 路径，`pwd` 真实 | 相对路径靠 `getcwd` + `/proc/self/fd` 还原 |
+| `realpath` | P2 | 词法规范化 + 存在性校验 | 不解析宿主软链 |
+| `chmod` `chown` `utimensat` `link` `symlink` `statfs` | P3 | 透传 9P | |
+| `inotify_add_watch` `inotify_rm_watch` | P3 | 远端 watch + 真实 watch 影子路径 | 需 `wslagent` |
+| `openat2` | 不覆盖 | 透传 9P | 用量极低 |
+| `io_uring`、直接 `syscall()`、静态链接（Go/musl）、Rust raw syscall（uutils）、容器、setuid | 不可能覆盖 | 仍走真实 `/mnt`（正确，性能同今天） | 见 `docs/limitations.md` |
 
+**启动期与 fork 安全**（实测踩出来的三条硬约束）：
+
+1. **构造顺序**：动态加载器可能在执行本库构造函数之前，让其它库的构造函数调用 `open/stat`。
+   此时 Go runtime 尚未初始化，调用 `//export` 函数会永久阻塞在 `_cgo_wait_runtime_init_done`。
+   因此构造函数之前 `g_go_ready=0`（全部直通），构造函数里主动拉起 Go runtime 后才置 1。
+2. **fork**：Go runtime 不支持 fork 后继续使用。`pthread_atfork` 子进程处理器把整个 hook
+   退化为直通（慢但正确）；`fork+exec` 不受影响。
+3. **重入**：Go 初始化期间再次进入 libc 包装时，线程局部标志让该次调用直接走真实函数，
+   避免 `sync.Once`/配置初始化自锁。
+
+**失败回落**：连接失败、协议错误、超时都映射成内部哨兵 `ErrnoTransport`，调用方一律返回
+“未处理”并调用真实 libc。只有服务端明确返回的业务 errno 才抛给程序。
 **统一安全网**：任何分发失败（连接失败、2 s 超时、5xx、协议错、内部错误）→ 计 `fallback`
 并调用真实函数。宁可慢，不可错。
 

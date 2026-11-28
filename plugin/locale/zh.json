@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "WSL 工具链搬移",
+    "description": "把命令行工具链放进 WSL 执行，并让 /mnt 文件调用走本机 Go 服务，绕开缓慢的 9P。"
+  }
+}
