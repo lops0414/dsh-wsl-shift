@@ -161,9 +161,10 @@ func (s *Server) handleOpen(w http.ResponseWriter, r *http.Request) {
 	if proto.Truncates(flags) {
 		goFlags |= os.O_TRUNC
 	}
-	if proto.Appends(flags) {
-		goFlags |= os.O_APPEND
-	}
+	// 注意：服务端句柄一律不用 O_APPEND。
+	// 追加语义由 WSL 侧在 memfd 上实现（fcntl F_SETFL O_APPEND），
+	// 服务端只做定位写；Go 的 os.File 在 O_APPEND 模式下禁止 WriteAt
+	// （errWriteAtInAppendMode），会把每次写回都变成 EIO。
 
 	f, err := os.OpenFile(winPath, goFlags, os.FileMode(modeRaw&0o777))
 	if err != nil {

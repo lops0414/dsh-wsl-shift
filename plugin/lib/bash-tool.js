@@ -135,14 +135,17 @@ export function createWslBashTool({ Base, defineTool, ctx, runtime, posixCwd, on
         // workdir 不是盘符路径时沿用会话目录。
       }
       const script = `${runtime.preamble()}cd ${shQuote(posix)} || { echo "dsh-wsl-shift: 无法进入工作目录 ${posix}" >&2; exit 1; }\n${spec.command}`
-      return this.executeArgv(spec, [
+      // 关键：脚本走 stdin，不要走 argv。
+      // wsl.exe 会把多个 argv 拼成一条命令行交给 /init，中间还会再过一层 shell；
+      // 实测这层会吃掉脚本里的双引号、提前展开 $VAR（GOCACHE 变空串、
+      // `echo "a  b"` 被拆成两个词）。改用 `bash -ls` + stdin 后，脚本原样进入 bash。
+      return this.executeArgv({ ...spec, stdin: script }, [
         runtime.wslExe,
         '-d',
         runtime.distro,
         '--',
         '/bin/bash',
-        '-lc',
-        script,
+        '-ls',
       ])
     }
 

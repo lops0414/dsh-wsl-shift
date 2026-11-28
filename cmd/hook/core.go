@@ -797,10 +797,24 @@ func flushObj(fd int, obj *fileObj, force bool) int32 {
 		return 0
 	}
 	data := make([]byte, size)
-	if _, err := syscall.Pread(fd, data, 0); err != nil {
-		return int32(errnoFromErr(err))
+	n, readErr := syscall.Pread(fd, data, 0)
+	if readErr != nil {
+		if cfg.debug {
+			logf("flush %c:%s pread failed: %v (size=%d)", obj.drive, obj.slashPath, readErr, size)
+		}
+		return int32(errnoFromErr(readErr))
+	}
+	if int64(n) != size {
+		// 短读不是错误：按实际读到的长度回写，并修正记录的大小。
+		if cfg.debug {
+			logf("flush %c:%s short read n=%d size=%d", obj.drive, obj.slashPath, n, size)
+		}
+		data = data[:n]
 	}
 	if errno := rpcWrite(obj.handle, 0, data, true); errno != 0 {
+		if cfg.debug {
+			logf("flush %c:%s write back failed: errno=%d (bytes=%d)", obj.drive, obj.slashPath, errno, len(data))
+		}
 		return errno
 	}
 	obj.origSize = size

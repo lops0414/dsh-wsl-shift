@@ -12,6 +12,7 @@ export const WSL_SHIFT_API = 1
 /** 当前进程内启用中的 runtime / 插件 ctx，供联动 API 使用。 */
 let activeRuntime
 let activeCtx
+let reconcileHook = () => {}
 const readyWaiters = new Set()
 
 function publishReady() {
@@ -35,6 +36,12 @@ function publishReady() {
     } catch {
       // 联动方回调异常不影响本插件。
     }
+  }
+  // ready 变化也要重新对账：dsh-bash-env 可能正等着我们的 ready 来决定是否显示 wsl 选项。
+  try {
+    reconcileHook(status)
+  } catch {
+    // ignore
   }
 }
 
@@ -76,6 +83,30 @@ export function wslCommandPrefix() {
 }
 
 /**
+ * 给联动方的运行时视图：所有字段都在**调用时**读取当前的 activeRuntime。
+ *
+ * 原因：dsh-bash-env 会长期持有一份我们给的工具定义。如果它闭包捕获的是旧的
+ * runtime 对象，本插件热重载/重启（端口、token 都变了）后那份定义就会用过期
+ * endpoint 跑，hook 直接失效。有了这个视图，工具定义只在下一次调用时取最新值。
+ */
+function liveRuntimeView() {
+  return {
+    get wslExe() {
+      return activeRuntime?.wslExe ?? 'wsl.exe'
+    },
+    get distro() {
+      return activeRuntime?.distro
+    },
+    get config() {
+      return activeRuntime?.config ?? {}
+    },
+    preamble() {
+      return activeRuntime?.preamble() ?? ''
+    },
+  }
+}
+
+/**
  * 给联动方（dsh-bash-env）复用：返回一个可直接 tools.register 的 bash 工具定义。
  *
  * @param {object} [options]
@@ -106,7 +137,7 @@ export async function createWslBashToolFor({ ctx, agent, posixCwd, Base, defineT
     Base: base,
     defineTool: define,
     ctx: hostCtx,
-    runtime: activeRuntime,
+    runtime: liveRuntimeView(),
     posixCwd: cwd ?? '/mnt/c',
     onWarning: (message) => activeCtx.logger.warn(`dsh-wsl-shift: ${message}`),
   })
@@ -250,26 +281,66 @@ export function apply(ctx) {
   }
 
   const reconcile = async () => {
+    // 联动模式下不注册 bash：dsh-bash-env 负责终端路由，只在它选中 wsl 时
+    // 通过 createWslBashToolFor 复用我们的执行器。
+    if (bashEnvOwnsTerminal()) {
+      for (const agent of [...records.keys()]) unmount(agent)
+      return
+    }
     for (const agent of ctx.agents.list()) {
       await mount(agent)
     }
+  }
+
+  // reconcile 可能被定时器、事件、ready 回调同时触发：串行化，避免同一会话
+  // 被并行挂载/撤销（重复注册会抛 "tool bash is already registered"）。
+  let reconcileChain = Promise.resolve()
+  const scheduleReconcile = () => {
+    reconcileChain = reconcileChain
+      .then(() => reconcile())
+      .catch((error) => warn(`对账失败：${String(error)}`))
+    return reconcileChain
+  }
+
+  // 握手是动态的：dsh-bash-env 可能在我们之后才启用/停用。
+  // tools/change 不一定会为对方的启停触发，所以这里再加一个轻量轮询。
+  let lastLinked = bashEnvOwnsTerminal()
+  reconcileHook = () => {
+    pokeHandshake()
+    void scheduleReconcile()
+  }
+  const pokeHandshake = () => {
+    const linked = bashEnvOwnsTerminal()
+    if (linked === lastLinked) return
+    lastLinked = linked
+    ctx.logger.info?.(
+      linked
+        ? 'dsh-wsl-shift: 检测到 dsh-bash-env 接管终端，撤回自己注册的 bash（改为提供执行器）'
+        : 'dsh-wsl-shift: dsh-bash-env 不再接管终端，恢复独立模式的 bash 注册',
+    )
+    void scheduleReconcile()
   }
 
   // 每个 Agent 的工具注册都挂在它自己的 ctx 上，随 Agent 销毁。
   ctx.effect(() => {
     const disposers = [
       ctx.on('agent/created', ({ agent }) => {
+        if (bashEnvOwnsTerminal()) return
         void mount(agent)
       }),
       ctx.on('agent/disposed', ({ agent }) => {
         unmount(agent)
       }),
       ctx.on('tools/change', () => {
-        void reconcile()
+        pokeHandshake()
+        void scheduleReconcile()
       }),
     ]
+    const timer = setInterval(pokeHandshake, 1500)
+    if (typeof timer.unref === 'function') timer.unref()
     return () => {
       stopped = true
+      clearInterval(timer)
       for (const dispose of disposers) dispose()
       for (const agent of [...records.keys()]) unmount(agent)
     }
@@ -297,20 +368,29 @@ export function apply(ctx) {
     void runtime.stop()
   })
 
-  const doctor = async () => ({
-    ...(await runtime.doctor()),
-    integration: {
-      api: WSL_SHIFT_API,
-      handshakePublished: globalThis.__DSH_WSL_SHIFT__ !== undefined,
-      bashEnvOwnsTerminal: bashEnvOwnsTerminal(),
-      mode: bashEnvOwnsTerminal() ? 'delegated' : 'standalone',
-    },
-    agents: ctx.agents.list().map((agent) => ({
-      id: agent.id,
-      installed: records.get(agent)?.installed === true,
-      posixCwd: records.get(agent)?.posixCwd,
-    })),
-  })
+  const doctor = async () => {
+    const linked = bashEnvOwnsTerminal()
+    const installed = ctx.agents.list().filter((agent) => records.get(agent)?.installed === true).length
+    return {
+      ...(await runtime.doctor()),
+      integration: {
+        api: WSL_SHIFT_API,
+        // linked：dsh-bash-env 在管终端，我们只在它选中 wsl 时提供执行器；
+        // standalone：没有别人管终端，我们自己注册 bash。
+        mode: linked ? 'linked' : 'standalone',
+        handshakePublished: globalThis.__DSH_WSL_SHIFT__ !== undefined,
+        bashEnvHandshake: globalThis.__DSH_BASH_ENV__ ?? null,
+        bashEnvOwnsTerminal: linked,
+        // 当前在多少个 Agent 上注册了我们自己的 bash（联动模式必须为 0）。
+        registeredBashAgents: installed,
+      },
+      agents: ctx.agents.list().map((agent) => ({
+        id: agent.id,
+        installed: records.get(agent)?.installed === true,
+        posixCwd: records.get(agent)?.posixCwd,
+      })),
+    }
+  }
 
   ctx.inject(['commands'], (commandCtx) => {
     ctx.effect(() => commandCtx.commands.register({
@@ -331,6 +411,8 @@ export function apply(ctx) {
           }
         }
         if (arg === 'status') {
+          const linked = bashEnvOwnsTerminal()
+          const installed = ctx.agents.list().filter((agent) => records.get(agent)?.installed === true).length
           return {
             kind: 'success',
             text: [
@@ -338,7 +420,8 @@ export function apply(ctx) {
               `distro=${runtime.distro ?? '(未启动)'}`,
               `endpoint=${runtime.endpoint ?? '(未启动)'}`,
               `hook=${runtime.selfCheck?.active === true ? 'active' : 'unknown/inactive'}`,
-              `agents=${records.size}`,
+              `mode=${linked ? 'linked（dsh-bash-env 管路由）' : 'standalone（自己注册 bash）'}`,
+              `registeredBash=${installed} 个会话`,
             ].join('\n'),
           }
         }
@@ -381,7 +464,7 @@ export function apply(ctx) {
     .start()
     .then(() => {
       publishReady()
-      return reconcile()
+      return scheduleReconcile()
     })
     .catch((error) => {
       warn(`未启用：${String(error)}。会话会继续使用原生 pwsh。`)
