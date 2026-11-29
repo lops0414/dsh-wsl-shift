@@ -176,6 +176,11 @@ func dsh_stat(path *C.char, follow C.int, out *C.struct_stat, outErr *C.int) C.i
 	}
 	st, errno := statRemote(drive, slash)
 	if errno != 0 {
+		// 连不上 Server（ErrnoTransport）时回落到真实 libc/9P：
+		// 宁可慢，不可错 —— 绝不能让 stat 直接失败。
+		if isTransport(errno) {
+			return 0
+		}
 		*outErr = C.int(errno)
 		return 1
 	}
@@ -204,6 +209,10 @@ func dsh_statx(path *C.char, follow C.int, out *C.struct_statx, outErr *C.int) C
 	}
 	st, errno := statRemote(drive, slash)
 	if errno != 0 {
+		// 同 dsh_stat：传输层失败一律回落真实 libc。
+		if isTransport(errno) {
+			return 0
+		}
 		*outErr = C.int(errno)
 		return 1
 	}
@@ -366,11 +375,12 @@ func dsh_stats(buf *C.char, n C.size_t) C.int {
 	if buf == nil || n == 0 {
 		return 0
 	}
-	h, m, f, r := Stats()
+	h, m, f, r, rok := Stats()
 	_, rns, oc, ons := Timings()
 	ch, cm := ContentStats()
 	ia, ie := InotifyStats()
 	line := "hits=" + itoa64(h) + " misses=" + itoa64(m) + " fallbacks=" + itoa64(f) + " rpc=" + itoa64(r) +
+		" rpcok=" + itoa64(rok) +
 		" rpc_ms=" + ftoaMs(rns) + " op=" + itoa64(oc) + " op_ms=" + ftoaMs(ons) +
 		" chit=" + itoa64(ch) + " cmiss=" + itoa64(cm) +
 		" iwatch=" + itoa64(ia) + " ievent=" + itoa64(ie)

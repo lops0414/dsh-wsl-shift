@@ -81,9 +81,18 @@ export function runWsl({ wslExe = DEFAULT_WSL, distro, script, input, timeoutMs 
   })
 }
 
+/** wslExe 是不是一个路径（而不是交给 PATH 解析的裸命令名）。 */
+function isPathLike(exe) {
+  return /[\\/]/.test(exe) || /^[A-Za-z]:/.test(exe)
+}
+
 /** 列出已安装的 WSL 发行版（默认发行版排在第一位）。 */
 export async function listDistros({ wslExe = DEFAULT_WSL } = {}) {
-  if (!existsSync(wslExe)) return []
+  // 只有明确写成路径时才做存在性检查。默认配置里的 'wsl.exe' 是裸命令名，
+  // 由 CreateProcess 按 PATH 解析；对它调用 existsSync 会按进程 cwd 解析成
+  // <cwd>\wsl.exe，恒为 false —— 那会让 detectDistro() 永远拿不到发行版，
+  // 插件于是卡在 ready=false（联动方就不会显示 WSL 选项）。
+  if (isPathLike(wslExe) && !existsSync(wslExe)) return []
   try {
     const result = await runWsl({
       wslExe,
@@ -95,11 +104,17 @@ export async function listDistros({ wslExe = DEFAULT_WSL } = {}) {
   } catch {
     // 出错就退回下面的直接调用。
   }
-  return new Promise((resolve) => {
-    const child = spawn(wslExe, ['-l', '-q'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+  /**
+   * 跑一次 `wsl.exe -l -q`。
+   * 只用 stdout：发行版名在 stdout，代理之类的告警在 stderr。
+   */
+  const query = (exe) => new Promise((resolve, reject) => {
+    const child = spawn(exe, ['-l', '-q'], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
     const out = []
     child.stdout.on('data', (c) => out.push(c))
-    child.on('error', () => resolve([]))
+    // stderr 必须消费掉，否则某些 wsl.exe 在缓冲写满后阻塞。
+    child.stderr.on('data', () => {})
+    child.on('error', reject)
     child.on('close', () => {
       const text = Buffer.concat(out).toString('utf8')
       const names = text
@@ -109,6 +124,20 @@ export async function listDistros({ wslExe = DEFAULT_WSL } = {}) {
       resolve(names)
     })
   })
+
+  try {
+    return await query(wslExe)
+  } catch (error) {
+    // PATH 里没有 wsl.exe 时退回 System32 的绝对路径（别直接当成「没装 WSL」）。
+    if (error?.code === 'ENOENT' && wslExe !== DEFAULT_WSL && existsSync(DEFAULT_WSL)) {
+      try {
+        return await query(DEFAULT_WSL)
+      } catch {
+        return []
+      }
+    }
+    return []
+  }
 }
 
 /** 检测默认发行版。 */

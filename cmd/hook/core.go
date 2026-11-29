@@ -159,6 +159,7 @@ var (
 	misses      int64
 	fallbacks   int64
 	rpcCalls    int64
+	rpcOK       int64 // 成功返回（errno==0）的 RPC 次数：只有它增长才证明加速真的生效
 	rpcNs       int64 // 累计 RPC 往返耗时（含等待）
 	contentHit  int64
 	contentMiss int64
@@ -268,10 +269,10 @@ func InotifyStats() (adds, events int64) {
 }
 
 // Stats 返回计数快照，供 atexit 输出。
-func Stats() (hitsN, missesN, fallbacksN, rpcN int64) {
+func Stats() (hitsN, missesN, fallbacksN, rpcN, rpcOKN int64) {
 	statMu.Lock()
 	defer statMu.Unlock()
-	return hits, misses, fallbacks, rpcCalls
+	return hits, misses, fallbacks, rpcCalls, rpcOK
 }
 
 // Timings 返回累计耗时快照（纳秒）。
@@ -297,10 +298,14 @@ var httpClient = &http.Client{
 // rpc 发起一次 KV 协议请求。
 func rpc(op string, form url.Values) (proto.KV, int32) {
 	started := time.Now()
+	ok := false
 	defer func() {
 		d := time.Since(started)
 		addRPC(d)
 		addRPCop(op, d)
+		if ok {
+			bump(&rpcOK)
+		}
 	}()
 	req, err := http.NewRequest(http.MethodPost, cfg.endpoint+"/rpc/"+op, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -335,6 +340,7 @@ func rpc(op string, form url.Values) (proto.KV, int32) {
 		}
 		return kv, proto.ErrnoTransport
 	}
+	ok = true
 	return kv, 0
 }
 
@@ -346,10 +352,14 @@ func rpc(op string, form url.Values) (proto.KV, int32) {
 // 只用于 readdir：清单太旧时不能拿它推断“文件不存在”。
 func rpcRawAge(op string, form url.Values) ([]byte, int64, int32) {
 	started := time.Now()
+	ok := false
 	defer func() {
 		d := time.Since(started)
 		addRPC(d)
 		addRPCop(op, d)
+		if ok {
+			bump(&rpcOK)
+		}
 	}()
 	req, err := http.NewRequest(http.MethodPost, cfg.endpoint+"/rpc/"+op, nil)
 	if err != nil {
@@ -390,15 +400,20 @@ func rpcRawAge(op string, form url.Values) ([]byte, int64, int32) {
 			ageMs = v
 		}
 	}
+	ok = true
 	return body, ageMs, 0
 }
 
 func rpcRaw(op string, form url.Values) ([]byte, int32) {
 	started := time.Now()
+	ok := false
 	defer func() {
 		d := time.Since(started)
 		addRPC(d)
 		addRPCop(op, d)
+		if ok {
+			bump(&rpcOK)
+		}
 	}()
 	req, err := http.NewRequest(http.MethodPost, cfg.endpoint+"/rpc/"+op, nil)
 	if err != nil {
@@ -440,6 +455,7 @@ func rpcRaw(op string, form url.Values) ([]byte, int32) {
 		}
 		return nil, proto.ErrnoTransport
 	}
+	ok = true
 	return body, 0
 }
 

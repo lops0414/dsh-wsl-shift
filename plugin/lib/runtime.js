@@ -208,11 +208,23 @@ export class ShiftRuntime {
       `DSH_SHIFT_STATS=1 stat -c '%F' ${shQuote(probe)} 1>/dev/null`,
     ].join('\n')
     const result = await runWsl({ wslExe: this.wslExe, distro: this.distro, script, timeoutMs: 20000 })
-    const active = /hits=\d+/.test(result.stderr)
-    if (!active) {
-      this.logger?.warn?.(`dsh-wsl-shift: 自检未看到 hook 命中：${result.stderr.trim()}`)
+    // 只有「真的加速过」才算 active：hits（缓存命中）或 rpcok（成功的 RPC）为正。
+    // 旧实现用 /hits=\d+/ 判断，hits=0 也算命中，于是 hook 完全连不上 Server 时也报 active。
+    const count = (name) => {
+      const m = new RegExp(`${name}=(\\d+)`).exec(result.stderr)
+      return m === null ? 0 : Number(m[1])
     }
-    return { active, probe, stderr: result.stderr.trim(), code: result.code }
+    const hits = count('hits')
+    const rpcok = count('rpcok')
+    const active = hits + rpcok > 0
+    if (!active) {
+      this.logger?.warn?.(
+        `dsh-wsl-shift: 自检未看到加速生效（hits=${hits} rpcok=${rpcok}），本次只走 9P 慢路径。`
+        + '最常见原因是 WSL 连不上 Windows 侧 Server：需要 mirrored 网络 + hostAddressLoopback=true'
+        + `（%USERPROFILE%\\.wslconfig）。自检输出：${result.stderr.trim()}`,
+      )
+    }
+    return { active, hits, rpcok, probe, stderr: result.stderr.trim(), code: result.code }
   }
 
   /** 每个 Agent 的 bash 工具使用的环境前缀。 */

@@ -405,8 +405,12 @@ export function apply(ctx) {
           try {
             await runtime.start()
             await reconcile()
+            // 端口 / token 都换了：必须重新发布握手并唤醒 onReady 订阅者，
+            // 否则 dsh-bash-env 会继续用旧 endpoint 的执行器（它的 ready 代数靠这个推进）。
+            publishReady()
             return { kind: 'success', text: `已重启：${runtime.endpoint}（${runtime.distro}）` }
           } catch (error) {
+            publishReady()
             return { kind: 'error', text: `重启失败：${String(error)}` }
           }
         }
