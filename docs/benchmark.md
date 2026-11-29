@@ -70,7 +70,7 @@
 
 ## 符号链接
 
-`ln -s` 现在是一次 RPC（阶段四）：`DSH_SHIFT_STATS=1 ln -s real.txt link.txt` 会看到
+`ln -s` 现在是一次 RPC（阶段五）：`DSH_SHIFT_STATS=1 ln -s real.txt link.txt` 会看到
 `symlink=1/2ms`，创建后立刻出现在目录清单里。此前走 9P，约 1.3ms 且目录可见性滞后一个 TTL。
 
 ## 已知不达标

@@ -68,9 +68,11 @@
 ┌─ dsh-wsl-shift-server.exe（Go，windows/amd64，仅标准库） ──────────┐
 │ 127.0.0.1:<随机端口>，X-DSH-Token，多盘白名单 C:/D:/E:…             │
 │ stat / readdir(FindFirstFileEx 批量元数据) / open / read / write /  │
-│ close / mkdir / rmdir / unlink / rename / truncate / health         │
+│ close / mkdir / rmdir / unlink / rename / truncate / access /       │
+│ symlink / health                                                    │
 │ TTL 缓存 + 写失效；句柄表 + 空闲回收；slog 结构化日志               │
 │ 阶段三：ReadDirectoryChangesW → SSE /rpc/watch                      │
+│ 阶段五：/rpc/symlink 直接写 IO_REPARSE_TAG_LX_SYMLINK               │
 └──────────────┬────────────────────────────────────────────────────┘
                │ HTTP over 127.0.0.1（mirrored 网络，实测可达）
                ▼
@@ -81,7 +83,7 @@
 │               + Go c-shared 核心（HTTP / fd 表 / memfd / 缓存 / 影子）│
 │ ~/.dsh-wsl-shift/{lib,shadow,config.json}                          │
 │ /dev/shm/dsh-{gocache,tmp,cargo}                                   │
-│ 阶段三：dsh-wsl-shift-wslagent（Go）SSE → 影子 → 原生 inotify       │
+│ 阶段三：进程内订阅 SSE → 改写影子条目 → 原生 inotify                │
 └────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -247,8 +249,8 @@ Go 的 `os.FileInfo` 不会把它识别成 `ModeSymlink`（实测 `Lstat` 报普
 **打开链接一律直通 9P**：Windows 侧打不开 WSL 的 LX reparse point（会 EIO），
 而 9P 本身能正确解析，所以 `cat link` 走慢路径但结果正确。
 
-注意：**创建**符号链接（`ln -s`）没有 RPC 化，仍走 9P，因此新链接在目录清单里
-最多滞后一个清单 TTL 才可见（默认 2s）。
+**创建**符号链接在阶段五改为走 `/rpc/symlink`（见 5.2.3），创建后立刻出现在目录清单里；
+打开链接仍一律直通 9P。
 
 ## 5.2.2 两个会咬人的 Windows 细节
 
@@ -500,21 +502,24 @@ Server 起不来 / WSL 不可用 / 自检失败 → **不挂 bash、不 restrict
 真正的收益来自**元数据密集**场景（git status、find、ls -lR、LSP 索引），
 而不是大文件吞吐，这与用户实测结论一致。
 
-## 14. 阶段划分
+## 14. 阶段划分（已完成 1–5）
 
 - **阶段一（MVP）**：Server 全量元数据/IO、Go 核心 hook（矩阵 P1）、影子目录、插件挂载、
   e2e、3x 验收。
-- **阶段二（性能）**：清单派生 stat 缓存、`.dsh-meta` 跨进程复用、`realpath` 词法化、
-  连接池、`/dev/shm` 环境、文件工具路径互译、10x 基准报告。
-- **阶段三（健壮性）**：`wslagent` + `ReadDirectoryChangesW` + SSE + 影子增量 +
-  `inotify_add_watch` 重定向 + 断线重连 + doctor + 设置页。
+- **阶段二（性能）**：LFS 元数据符号、`readlink`/`stat` 缓存、`/rpc/listwithdata` 内容预取、
+  服务端内容缓存、影子目录增量刷新、10x 基准报告。
+- **阶段三（变更通知）**：`ReadDirectoryChangesW` + SSE + `inotify_add_watch` 重定向 +
+  影子条目改写 + 断线重连（进程内实现，无独立 agent 进程）。
+- **阶段四（realpath 与正确性修补）**：接管 `realpath`/`canonicalize_file_name`、
+  只读关闭不失效缓存、句柄补 `FILE_SHARE_DELETE`、符号链接按 reparse point 正确上报。
+- **阶段五（创建符号链接）**：`/rpc/symlink` 直接写 `IO_REPARSE_TAG_LX_SYMLINK`，
+  创建即入清单，失败回落 `CreateSymbolicLinkW` → 真实 9P `symlink(2)`。
 
 ## 15. 目录结构
 
 ```
 cmd/dsh-wsl-shift-server/    Windows HTTP Server（//go:build windows）
-cmd/dsh-wsl-shift-wslagent/  WSL 事件循环（阶段三）
-cmd/hook/                    c-shared：C 垫片 + Go 核心
+cmd/hook/                    c-shared：C 垫片 + Go 核心（含 SSE/inotify 桥接）
 cmd/hook/csrc/               C 头文件与契约注释
 internal/proto|winfs|server|cache|hook/   可单测的核心
 plugin/                      dsh 插件层（bundle + manager + bash 工具）

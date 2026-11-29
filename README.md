@@ -15,10 +15,12 @@ Linux 工具链在 WSL 里爽（git / rg / find / gcc / gopls / node …），�
 
 ```powershell
 # 1. 构建（会自动把 Go 装进 WSL 用户目录，并用 gcc 编 .so）
-pwsh -File scripts/build.ps1
+#    Windows 默认执行策略禁止跑脚本，加 -ExecutionPolicy Bypass；
+#    没装 PowerShell 7 时把 pwsh 换成 powershell.exe
+pwsh -ExecutionPolicy Bypass -File scripts/build.ps1
 
-# 2. 端到端验收（起 Server → 推 .so 进 WSL → 16 项断言）
-pwsh -File scripts/e2e.ps1
+# 2. 端到端验收（起 Server → 推 .so 进 WSL → 全部断言）
+pwsh -ExecutionPolicy Bypass -File scripts/e2e.ps1
 
 # 3. 在 Web GUI 的 Plugins → Add plugin 里填：<本仓库>\plugin
 ```
@@ -32,17 +34,18 @@ pwsh -File scripts/e2e.ps1
 | [限制与取舍](docs/limitations.md) | 静态二进制/容器/setuid/大文件/ino 等，以及 vs FUSE vs 9P |
 | [基准测试](docs/benchmark.md) | 实测数字、方法、已知不达标项 |
 
-## 现状（阶段一 MVP）
+## 现状（阶段一～五）
 
-- ✅ Server：stat / readdir / open / read / write / close / mkdir / rmdir / unlink / rename / truncate / access，
+- ✅ Server：stat / readdir / open / read / write / close / mkdir / rmdir / unlink / rename / truncate / access / symlink，
   多盘路由、token 鉴权、TTL 缓存、句柄回收、结构化日志
-- ✅ Hook：open 家族、stat 家族、opendir、命名空间变更、access、fsync、dup、xattr，
-  含启动期/fork/重入守卫与失败回落
-- ✅ 影子目录：opendir 物化 + 目录清单派生 stat 缓存
+- ✅ Hook：open 家族、stat 家族、opendir、命名空间变更、access、fsync、dup、xattr、
+  `readlink`/`realpath`、`inotify_add_watch`，含启动期/fork/重入守卫与失败回落
+- ✅ 影子目录：opendir 物化 + 目录清单派生 stat 缓存 + 增量刷新
 - ✅ 插件：每 Agent 的 WSL bash 工具、隐藏 pwsh、提示段、`/wsl-shift` 命令、doctor 路由
-- ✅ e2e 16/16；`find` 类元数据遍历 13–59x（见 benchmark）
-- ⏳ 阶段二：LFS stat 符号快路径、批量 stat RPC、跨进程清单缓存、≥10x 的 git/rg 基准
-- ⏳ 阶段三：ReadDirectoryChangesW → SSE → 影子增量 → 原生 inotify、断线重连、doctor 完善
+- ✅ 远端变更 → SSE → 原生 inotify；`ln -s` 走 RPC 写 WSL 原生 reparse point
+- ✅ e2e 全绿（写读、目录、截断、大文件、UTF-8、遍历、符号链接、inotify）
+- ✅ 实测（5000 文件）：`ls -lR` 87x、`grep -rl` 43x、`find` 35x、`du` 29x、`rg -l` 6.9x，见 [基准测试](docs/benchmark.md)
+- ⚠️ 静态二进制、uutils `ls` 的裸 syscall xattr、`io_uring`、容器内进程不加速，见 [限制与取舍](docs/limitations.md)
 
 ## 开发
 

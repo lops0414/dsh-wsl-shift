@@ -23,7 +23,7 @@ state.json
 .vscode/
 .idea/
 .DS_Store
-Thumbs.db.hook-*
+Thumbs.db
+.hook-*
 .ctest/
 .bench3/
-.bench2/

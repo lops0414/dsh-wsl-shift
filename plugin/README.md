@@ -54,8 +54,10 @@ WSL2
 1. 构建产物（需要本机 Go，以及 WSL 里的 gcc；脚本会自动把 Go 装进 WSL 用户目录）：
 
    ```powershell
-   pwsh -File scripts/build.ps1
+   pwsh -ExecutionPolicy Bypass -File scripts/build.ps1
    ```
+
+   （没装 PowerShell 7 时把 `pwsh` 换成 `powershell.exe`；Windows 默认执行策略禁止跑脚本。）
 
    产出：
 

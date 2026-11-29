@@ -1,4 +1,4 @@
-# 构建 dsh-wsl-shift 的三个产物：
+﻿# 构建 dsh-wsl-shift 的三个产物：
 #   dist/dsh-wsl-shift-server.exe   Windows HTTP 中转服务
 #   dist/libdshhook.so              WSL 侧 LD_PRELOAD 拦截库（c-shared）
 #   dist/dsh-wsl-shift-wslagent     WSL 侧事件循环（阶段三，存在时才构建）
@@ -26,7 +26,13 @@ try {
 if (-not $SkipHook) {
     Write-Host "== WSL hook (.so) =="
     $selfExe = (Get-Process -Id $PID).Path
-    & $selfExe -NoProfile -File (Join-Path $PSScriptRoot "setup-wsl-go.ps1") -Distro $Distro
+    $setup = Join-Path $PSScriptRoot "setup-wsl-go.ps1"
+    if ($Distro -ne "") {
+        & $selfExe -NoProfile -ExecutionPolicy Bypass -File $setup -Distro $Distro
+    } else {
+        # 空字符串经 -File 传参会整段丢失（Missing an argument），所以干脆不传。
+        & $selfExe -NoProfile -ExecutionPolicy Bypass -File $setup
+    }
     if ($LASTEXITCODE -ne 0) { throw "准备 WSL Go 工具链失败" }
 
     $target = $Distro
