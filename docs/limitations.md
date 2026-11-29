@@ -78,6 +78,28 @@ Go（默认 `CGO_ENABLED=0`）、Rust musl、部分 BusyBox 等静态二进制**
 
 loop 设备、块设备直读、`open_by_handle_at`、`/proc/<pid>/root` 等路径不受 hook 影响。
 
+### 1.6 WSL 必须是 mirrored 网络 + `hostAddressLoopback`
+
+Server 只绑 `127.0.0.1`（见 `AGENTS.md` 安全底线），所以 WSL 内的 `127.0.0.1` 必须指向
+**Windows 宿主**，这只有 mirrored 网络能做到：
+
+```ini
+# %USERPROFILE%\.wslconfig
+[wsl2]
+networkingMode=mirrored
+
+[experimental]
+hostAddressLoopback=true
+```
+
+改完必须 `wsl.exe --shutdown` 再启动才生效（`ip addr` 里 `lo` 出现 `10.255.255.254/32`、
+并且没有 `eth0` 就是 mirrored）。
+
+NAT 模式下 WSL 的 `127.0.0.1` 是它自己，Server 完全不可达：
+`DSH_SHIFT_STATS=1` 会看到 `rpc>0` 但 `rpcok=0`，`/wsl-shift doctor` 报 `hook.active=false`，
+`hook.stderr` 里带 `stat: cannot stat ... ` 或连接超时。此时**命令仍然正确**，
+只是全部退回 9P 慢路径（回落规则见 §2.8）。
+
 ## 2. 本方案主动选择的限制
 
 ### 2.1 大文件直通（> 4 MB 默认阈值）
@@ -130,6 +152,24 @@ Windows 没有 POSIX inode。`st_ino` 用 `FNV-1a(小写全路径)` 合成：
 - 每个被 hook 的进程首次加载多 5–15 ms，并常驻 Go runtime（共享页为主）。
 - 影子目录、`.so`、配置都在 `~/.dsh-wsl-shift`，卸载只需删该目录。
 
+### 2.8 Server 连不上时一律回落（宁可慢，不可错）
+
+「连不上 Server」包括：Server 没起、端口变了、token 错、WSL 网络不是 mirrored（§1.6）、
+Server 正在重启。判定方式是 hook 内部的哨兵 `ErrnoTransport`（`proto.Errno=1000`，
+**永远不会作为 errno 交给应用**）。
+
+规则：**任何 interposer 遇到 `ErrnoTransport` 都必须「未处理」（返回 0），交回真实 libc 走 9P。**
+
+| 层 | 行为 |
+|---|---|
+| `open` / `opendir` / `access` / `mkdir` / `rmdir` / `unlink` / `rename` / `truncate` / `symlink` | RPC 返回传输错误 → 返回“未处理”，libc 继续走 9P |
+| `stat` / `statx` / `lstat` | 同上（曾经这里把 1000 直接当 errno 返回，导致 Server 一断 `stat` 就报 `Unknown error 1000`、整条命令失败；现在已统一回落） |
+| 缓存/影子层 | 传输失败只影响“这次能否加速”，不写入缓存、不物化半成品，所以下一次调用会重新尝试 RPC |
+
+由此得到的性质：**加速层失效等于“性能退回今天”，绝不等价于“读到空内容/写丢数据/stat 失败”。**
+排查时看 `DSH_SHIFT_STATS=1`：`rpc>0` 且 `rpcok=0` 就是“在发 RPC 但全部失败”的特征；
+`/wsl-shift doctor` 的 `hook.active` 为 `false` 时，同一份 `hook.stderr` 会带上原因。
+
 ## 3. 与其它方案的取舍
 
 | 维度 | 9P 直连（现状） | FUSE 用户态文件系统 | 本方案（LD_PRELOAD + HTTP） |
@@ -159,10 +199,13 @@ Windows 没有 POSIX inode。`st_ino` 用 `FNV-1a(小写全路径)` 合成：
 | 文件名含控制字符 | 协议用长度前缀传输，支持；但个别工具自身不支持 |
 | 同一文件被 WSL 与 Windows 同时写 | 最后写入者胜；与今天的 9P 行为一致 |
 | Server 崩溃时正在写 | `fsync` 返回 EIO 并告警；`close` 尽力刷盘，可能丢最后一次写 |
+| Server 没起 / WSL 连不上 Server（非 mirrored） | 全部 interposer 返回“未处理”，走真实 9P：**慢但正确**，不会 stat 失败、不会读到空内容（§2.8） |
 
 ## 5. 不支持但可预期报错的场景
 
 - WSL 发行版不存在 / 未安装 → 插件降级，不挂 bash，保留 pwsh，doctor 给出原因。
+- WSL 网络不是 mirrored（缺 `.wslconfig`）→ 插件仍 ready，但 `hook.active=false`、命令退回 9P 速度；
+  doctor 的 `hook.stderr` 与日志都会点名这一点（§1.6）。
 - WSL 内缺 `gcc` → 构建脚本报错并给出 `apt install gcc` 指引（运行期不依赖 gcc）。
 - 会话权限不是 `danger-full-access` → `wsl.exe` 可能无法启动，插件明确报错，不静默降级。
 - 盘符不在白名单 → Server 返回 404，hook 回落到真实 9P（该盘不加速，但能用）。
